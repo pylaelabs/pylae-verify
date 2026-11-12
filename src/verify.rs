@@ -6,18 +6,30 @@
 //! bundle manifest. Level 2 (ATTRIBUTION) is seed-keyed and out of scope — it
 //! is always reported as skipped.
 //!
-//! Fail-closed: any linkage gap, leaf/Merkle/tombstone/manifest mismatch, or
-//! config resolution failure marks structural verification as NOT passed.
+//! Three outcomes ([`Outcome`]). Any leaf/Merkle/tombstone/manifest mismatch or
+//! config resolution failure is a discrepancy, and structural verification
+//! fails. A slot no leaf holds is not one: at Level 1 it is a **gap** (spec
+//! §10), which this level reports and does not thread linkage through, and
+//! which only Level 2 can tell explained from unexplained. A bundle whose
+//! only problem is gaps is therefore neither passed nor failed.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::bundle::{ActionRow, Bundle, ErasureRow, EventRow, SnapshotRow};
+use serde_json::Value;
+
+use crate::bundle::{ActionRow, BlockRow, Bundle, ErasureRow, EventRow, SnapshotRow};
 use crate::canonical::{canonical_json, canonical_params_hash, canonical_value_hash, sha256_hex};
 use crate::chain::{
     block_root, genesis_hash, normalize_timestamp, tombstone_hash, ActionLeaf, ErasureLeaf,
     EventLeaf, ResponseLeaf, SnapshotInputs,
 };
+
+/// The highest slot and the highest block number a chain writes: 2^53 − 1,
+/// the largest integer every JSON reader holds exactly, far past any slot a
+/// deployment stamps. With 1, the bounds of every slot and block number this
+/// verifier takes from a row. A value outside them is reported and is never
+/// used as a bound of what to read.
+pub const DOMAIN_MAX: i64 = (1 << 53) - 1;
 
 #[derive(Default)]
 pub struct Report {
@@ -30,11 +42,18 @@ pub struct Report {
     /// with them, but nothing was checked either, and the leaf-recomputation
     /// line must not claim otherwise.
     pub leaves_not_recomputed: Vec<String>,
+    /// Slots no leaf holds, each named by the leaf after it: gaps at Level 1
+    /// (spec §10), never threaded and never a discrepancy by themselves.
     pub linkage_gaps: Vec<String>,
     pub block_count: usize,
     pub block_problems: Vec<String>,
+    /// Report-only lines about the blocks, such as a file out of order.
+    pub block_notes: Vec<String>,
     pub tombstone_count: usize,
     pub tombstone_problems: Vec<String>,
+    /// Report-only lines about erased rows, such as a column an older
+    /// producer did not clear (spec §6).
+    pub erasure_notes: Vec<String>,
     pub snapshot_count: usize,
     pub snapshot_problems: Vec<String>,
     /// Distinct content hashes the chain says a complete archive would
@@ -47,6 +66,28 @@ pub struct Report {
     pub config_resolved: usize,
     pub config_unresolved: Vec<String>, // report-only limitations (e.g. manifest kind)
     pub config_problems: Vec<String>,   // genuine resolution failures (tamper)
+    /// Level 1's MAY (spec §10): leaves next to a slot no leaf holds that the
+    /// values a claim states for the slot locate — the leaf before, held to
+    /// the claim's `prev_hash`, or the leaf after, recomputed against its
+    /// stamp. Claims are read without their signatures, so this never passes
+    /// or fails anything: it says where to look.
+    pub located: Vec<i64>,
+    /// Report-only lines about the claims Level 1 reads.
+    pub claim_notes: Vec<String>,
+}
+
+/// What Level 1 concludes about a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every keyless check holds, and every slot from genesis to the last
+    /// leaf holds a leaf.
+    Ok,
+    /// No check found a discrepancy, and slots no leaf holds leave linkage
+    /// unproven across them. Neither passed nor failed: whether something
+    /// explains each gap is a Level 2 question (spec §10).
+    Gaps,
+    /// A check found a discrepancy.
+    Failed,
 }
 
 impl Report {
@@ -60,15 +101,35 @@ impl Report {
     /// check that sees it.
     #[must_use]
     pub fn structural_passed(&self) -> bool {
-        self.genesis_error.is_none()
-            && self.manifest_problems.is_empty()
-            && self.leaf_mismatches.is_empty()
-            && self.leaves_not_recomputed.is_empty()
-            && self.linkage_gaps.is_empty()
-            && self.block_problems.is_empty()
-            && self.tombstone_problems.is_empty()
-            && self.snapshot_problems.is_empty()
-            && self.config_problems.is_empty()
+        self.outcome() == Outcome::Ok
+    }
+
+    /// The discrepancies found, gaps aside.
+    #[must_use]
+    pub fn discrepancies(&self) -> usize {
+        self.manifest_problems.len()
+            + self.leaf_mismatches.len()
+            + self.block_problems.len()
+            + self.tombstone_problems.len()
+            + self.snapshot_problems.len()
+            + self.config_problems.len()
+            + usize::from(self.genesis_error.is_some())
+    }
+
+    /// What the level concludes: a discrepancy fails it; otherwise gaps leave
+    /// it neither passed nor failed; otherwise it passes.
+    #[must_use]
+    pub fn outcome(&self) -> Outcome {
+        if self.discrepancies() > 0 {
+            Outcome::Failed
+        } else if !self.linkage_gaps.is_empty() {
+            Outcome::Gaps
+        } else if !self.leaves_not_recomputed.is_empty() {
+            // A leaf nothing explains leaving unchecked: not a gap's.
+            Outcome::Failed
+        } else {
+            Outcome::Ok
+        }
     }
 }
 
@@ -85,7 +146,7 @@ impl<'b> Leaf<'b> {
         match self {
             Leaf::Action(a) => Some(&a.chain_hash),
             Leaf::Erasure(e) => Some(&e.chain_hash),
-            Leaf::Event(e) => Some(&e.chain_hash),
+            Leaf::Event(e) => e.chain_hash.as_deref(),
             Leaf::Response(a) => a.response_chain_hash.as_deref(),
         }
     }
@@ -96,6 +157,40 @@ impl<'b> Leaf<'b> {
             Leaf::Event(_) => "event",
             Leaf::Response(_) => "response",
         }
+    }
+    /// Whether the row carries everything its preimage folds besides the
+    /// predecessor: an event row without its uid does not.
+    fn recomputable(&self) -> bool {
+        !matches!(self, Leaf::Event(e) if e.event_uid.is_none())
+    }
+}
+
+/// Whether `v` is a slot or a block number a chain writes.
+fn in_domain(v: i64) -> bool {
+    (1..=DOMAIN_MAX).contains(&v)
+}
+
+/// Place `leaf` in its slot: reported instead when the slot is out of the
+/// domain, and recorded as doubled when another leaf holds it already.
+fn place<'b>(
+    index: &mut BTreeMap<i64, Leaf<'b>>,
+    doubled: &mut BTreeSet<i64>,
+    r: &mut Report,
+    cv: i64,
+    leaf: Leaf<'b>,
+    duplicate: &str,
+) {
+    if !in_domain(cv) {
+        r.leaf_mismatches.push(format!(
+            "chain_version {cv} ({}): outside the domain of a slot, 1 to {DOMAIN_MAX}",
+            leaf.kind()
+        ));
+        return;
+    }
+    if index.insert(cv, leaf).is_some() {
+        doubled.insert(cv);
+        r.leaf_mismatches
+            .push(format!("chain_version {cv}: {duplicate}"));
     }
 }
 
@@ -123,8 +218,11 @@ pub fn verify(b: &Bundle) -> Report {
 
     // ── Index leaves by chain_version; detect collisions ───────────────────
     let mut index: BTreeMap<i64, Leaf> = BTreeMap::new();
+    // Slots two leaves claim. Neither leaf is what a block's last_chain_hash
+    // is held to (spec §7): the collision is the finding.
+    let mut doubled: BTreeSet<i64> = BTreeSet::new();
 
-    let mut seen_action_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen_action_ids: HashSet<&str> = HashSet::new();
     for a in &b.actions {
         // Every lookup below keys actions by `id` (tombstones, snapshots);
         // two rows under one id would let those lookups answer for either.
@@ -134,28 +232,44 @@ pub fn verify(b: &Bundle) -> Report {
                 a.id
             ));
         }
-        if index.insert(a.chain_version, Leaf::Action(a)).is_some() {
-            r.leaf_mismatches
-                .push(format!("chain_version {}: duplicate leaf", a.chain_version));
-        }
+        place(
+            &mut index,
+            &mut doubled,
+            &mut r,
+            a.chain_version,
+            Leaf::Action(a),
+            "duplicate leaf",
+        );
         if let Some(rcv) = a.response_chain_version {
-            if index.insert(rcv, Leaf::Response(a)).is_some() {
-                r.leaf_mismatches
-                    .push(format!("chain_version {rcv}: duplicate response leaf"));
-            }
+            place(
+                &mut index,
+                &mut doubled,
+                &mut r,
+                rcv,
+                Leaf::Response(a),
+                "duplicate response leaf",
+            );
         }
     }
     for e in &b.erasures {
-        if index.insert(e.chain_version, Leaf::Erasure(e)).is_some() {
-            r.leaf_mismatches
-                .push(format!("chain_version {}: duplicate leaf", e.chain_version));
-        }
+        place(
+            &mut index,
+            &mut doubled,
+            &mut r,
+            e.chain_version,
+            Leaf::Erasure(e),
+            "duplicate leaf",
+        );
     }
     for e in &b.events {
-        if index.insert(e.chain_version, Leaf::Event(e)).is_some() {
-            r.leaf_mismatches
-                .push(format!("chain_version {}: duplicate leaf", e.chain_version));
-        }
+        place(
+            &mut index,
+            &mut doubled,
+            &mut r,
+            e.chain_version,
+            Leaf::Event(e),
+            "duplicate leaf",
+        );
     }
     r.leaf_count = index.len();
 
@@ -173,6 +287,8 @@ pub fn verify(b: &Bundle) -> Report {
         .collect();
 
     // ── Chain walk: recompute every leaf and check linkage (spec §5, §10) ──
+    // The slots whose leaf recomputed: a claim is read only from one of them.
+    let mut recomputed_clean: BTreeSet<i64> = BTreeSet::new();
     for (&cv, leaf) in &index {
         let stored = match leaf.stored_hash() {
             Some(h) => h,
@@ -184,6 +300,13 @@ pub fn verify(b: &Bundle) -> Report {
                 continue;
             }
         };
+        if !leaf.recomputable() {
+            r.leaf_mismatches.push(format!(
+                "chain_version {cv} ({}): missing event_uid",
+                leaf.kind()
+            ));
+            continue;
+        }
         let prev: &str = if cv == 1 {
             match genesis.as_deref() {
                 Some(g) => g,
@@ -200,6 +323,16 @@ pub fn verify(b: &Bundle) -> Report {
         } else {
             match stored_by_cv.get(&(cv - 1)) {
                 Some(h) => h,
+                // A row holds the slot before, with no hash to chain onto:
+                // that row is the finding, and this slot is not a gap's.
+                None if index.contains_key(&(cv - 1)) => {
+                    r.leaves_not_recomputed.push(format!(
+                        "chain_version {cv} ({}): the leaf at {} has no chain_hash",
+                        leaf.kind(),
+                        cv - 1
+                    ));
+                    continue;
+                }
                 None => {
                     r.linkage_gaps
                         .push(format!("chain_version {cv}: no predecessor at {}", cv - 1));
@@ -214,12 +347,50 @@ pub fn verify(b: &Bundle) -> Report {
         };
 
         let recomputed = recompute_leaf(leaf, prev, &era_by_target, &mut r);
-        if recomputed != stored {
+        if recomputed == stored {
+            recomputed_clean.insert(cv);
+        } else {
             r.leaf_mismatches.push(format!(
                 "chain_version {cv} ({}): recomputed hash != stored",
                 leaf.kind()
             ));
         }
+    }
+
+    // ── Level 1's MAY (spec §10): what claims locate around a gap ──────────
+    let witnesses = level_one_witnesses(&b.events, &recomputed_clean, &mut r);
+    let mut located: BTreeSet<i64> = BTreeSet::new();
+    for (&slot, witness) in &witnesses {
+        if index.contains_key(&slot) {
+            continue;
+        }
+        if let (Some(prev), Some(before)) = (&witness.prev, stored_by_cv.get(&(slot - 1))) {
+            if *before != prev.as_str() {
+                located.insert(slot - 1);
+            }
+        }
+        if let Some(next) = slot.checked_add(1) {
+            if let (Some(after), Some(stored)) = (index.get(&next), stored_by_cv.get(&next)) {
+                if after.recomputable()
+                    && recompute_leaf(after, &witness.stamp, &era_by_target, &mut r) != *stored
+                {
+                    located.insert(next);
+                }
+            }
+        }
+    }
+    r.located = located.into_iter().collect();
+    if !r.located.is_empty() {
+        r.claim_notes.push(format!(
+            "leaves next to a slot no leaf holds that the values a claim states for the slot \
+             locate: {} (claims are read without their signatures, which Level 1 does not \
+             check: the slot stays a gap, and this says where to look)",
+            r.located
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
 
     // ── Tombstone consistency (spec §6) ────────────────────────────────────
@@ -253,6 +424,47 @@ pub fn verify(b: &Bundle) -> Report {
                 )),
             },
             None => { /* target action outside the exported window: acceptable */ }
+        }
+    }
+    // What an erased row still carries (spec §6: a partial erasure MUST be
+    // surfaced). Judged against the producer that exported the bundle,
+    // which may be later than the one that erased: a column an older
+    // producer did not clear is a note when the exporter predates clearing
+    // it, and a failure otherwise.
+    let exporter = version_triple(&b.manifest.tool_version);
+    for a in b
+        .actions
+        .iter()
+        .filter(|a| a.redacted_marker_hash.is_some())
+    {
+        let carried: Vec<(&str, [u64; 3])> = CLEARED_BY_ERASURE
+            .iter()
+            .filter(|(column, _)| cleared_column(a, column).is_some())
+            .copied()
+            .collect();
+        if carried.is_empty() {
+            continue;
+        }
+        let columns = carried
+            .iter()
+            .map(|(column, _)| *column)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if carried
+            .iter()
+            .all(|(_, since)| exporter.is_some_and(|v| v < *since))
+        {
+            r.erasure_notes.push(format!(
+                "action {}: erased, and still carries {columns}, which Pylae {} — the version \
+                 that exported this bundle — did not clear on erasure (spec §6): reported, \
+                 not a failure",
+                a.id, b.manifest.tool_version
+            ));
+        } else {
+            r.tombstone_problems.push(format!(
+                "action {}: erased, and still carries {columns} (spec §6: a partial erasure)",
+                a.id
+            ));
         }
     }
 
@@ -328,8 +540,7 @@ pub fn verify(b: &Bundle) -> Report {
     // Spec §9: a snapshot row appears if and only if its action carried a
     // snapshot. The loop above walks actions, so a row naming no action at
     // all is only visible from this side.
-    let action_ids: std::collections::HashSet<&str> =
-        b.actions.iter().map(|a| a.id.as_str()).collect();
+    let action_ids: HashSet<&str> = b.actions.iter().map(|a| a.id.as_str()).collect();
     for s in &b.snapshots {
         if !action_ids.contains(s.action_id.as_str()) {
             r.snapshot_problems.push(format!(
@@ -340,46 +551,95 @@ pub fn verify(b: &Bundle) -> Report {
     }
 
     // ── Merkle blocks (spec §7) ────────────────────────────────────────────
+    //
+    // Every value of a header is the producer's word. None of them is a bound
+    // of what to read: a block's leaves are the rows its range holds, read
+    // by row, so a forged range costs what the bundle's rows do.
     r.block_count = b.blocks.len();
-    let mut blocks: Vec<&_> = b.blocks.iter().collect();
+    let mut numbers: BTreeMap<i64, usize> = BTreeMap::new();
+    for bl in &b.blocks {
+        *numbers.entry(bl.block_number).or_insert(0) += 1;
+    }
+    for (number, times) in &numbers {
+        if *times > 1 {
+            r.block_problems.push(format!(
+                "block {number}: block_number appears {times} times in blocks.jsonl"
+            ));
+        }
+    }
+    if b.blocks
+        .windows(2)
+        .any(|pair| pair[0].block_number > pair[1].block_number)
+    {
+        r.block_notes.push(
+            "blocks.jsonl is not in ascending block_number order (spec §9 has the producer \
+             write it unique and ascending): verified in that order"
+                .to_string(),
+        );
+    }
+    let mut blocks: Vec<&BlockRow> = b.blocks.iter().collect();
     blocks.sort_by_key(|bl| bl.block_number);
     let mut prev_merkle: Option<&str> = None;
     for bl in &blocks {
-        let leaves: Vec<&str> = (bl.first_chain_version..=bl.last_chain_version)
-            .filter_map(|cv| stored_by_cv.get(&cv).copied())
-            .collect();
-        // Spec §10, Sealing: a slot in the block's range that no leaf holds
-        // makes the block not intact, whether or not the root recomputes.
-        // Where the lost leaf was sealed the root below also mismatches;
-        // where the slot was empty at sealing time the root recomputes, and
-        // this line is the only thing that reports the block.
-        let empty: Vec<i64> = (bl.first_chain_version..=bl.last_chain_version)
-            .filter(|cv| !index.contains_key(cv))
-            .collect();
-        if !empty.is_empty() {
+        if header_out_of_domain(bl) {
             r.block_problems.push(format!(
-                "block {}: slot(s) {} in its range hold no leaf",
-                bl.block_number,
-                ranges(&empty)
+                "block {}: its header holds a block number or a slot outside 1 to \
+                 {DOMAIN_MAX}, or a range that ends before it starts: nothing in the bundle \
+                 is held to it",
+                bl.block_number
             ));
-        }
-        match block_root(&leaves, bl.actions_count) {
-            Some(root) if root == bl.merkle_root => {}
-            Some(_) => r.block_problems.push(format!(
-                "block {}: Merkle/block root mismatch",
-                bl.block_number
-            )),
-            None => r.block_problems.push(format!(
-                "block {}: empty or zero-count leaf set",
-                bl.block_number
-            )),
-        }
-        if let Some(h) = stored_by_cv.get(&bl.last_chain_version) {
-            if *h != bl.last_chain_hash {
+        } else {
+            let (first, last) = (bl.first_chain_version, bl.last_chain_version);
+            let span = last - first + 1;
+            if bl.actions_count < 1 || bl.actions_count > span {
                 r.block_problems.push(format!(
-                    "block {}: last_chain_hash != leaf at last version",
-                    bl.block_number
+                    "block {}: its header claims {} leaves over a range of {span} slot(s)",
+                    bl.block_number, bl.actions_count
                 ));
+            }
+            let held: Vec<i64> = index.range(first..=last).map(|(cv, _)| *cv).collect();
+            let leaves: Vec<&str> = held
+                .iter()
+                .filter_map(|cv| stored_by_cv.get(cv).copied())
+                .collect();
+            // Spec §10, Sealing: a slot in the block's range that no leaf holds
+            // makes the block not intact, whether or not the root recomputes.
+            // Where the lost leaf was sealed the root below also mismatches;
+            // where the slot was empty at sealing time the root recomputes, and
+            // this line is the only thing that reports the block.
+            let empty = runs_without_leaf(&held, first, last);
+            if !empty.is_empty() {
+                r.block_problems.push(format!(
+                    "block {}: slot(s) {} in its range hold no leaf",
+                    bl.block_number,
+                    format_runs(&empty)
+                ));
+            }
+            match u64::try_from(bl.actions_count)
+                .ok()
+                .and_then(|count| block_root(&leaves, count))
+            {
+                Some(root) if root == bl.merkle_root => {}
+                Some(_) => r.block_problems.push(format!(
+                    "block {}: Merkle/block root mismatch",
+                    bl.block_number
+                )),
+                None => r.block_problems.push(format!(
+                    "block {}: empty or zero-count leaf set",
+                    bl.block_number
+                )),
+            }
+            // Spec §7: a last slot two leaves hold has no one leaf to hold
+            // the header to; the collision is reported as such, once.
+            if !doubled.contains(&last) {
+                if let Some(h) = stored_by_cv.get(&last) {
+                    if *h != bl.last_chain_hash {
+                        r.block_problems.push(format!(
+                            "block {}: last_chain_hash != leaf at last version",
+                            bl.block_number
+                        ));
+                    }
+                }
             }
         }
         // Sealed-block linkage: each block commits its predecessor's root.
@@ -453,8 +713,7 @@ pub fn verify(b: &Bundle) -> Report {
     //
     // A verifier that skips this checks only the rows it was handed, which
     // is the producer's choice of what to hand over.
-    let archived: std::collections::HashSet<&str> =
-        b.configs.iter().map(|c| c.content_hash.as_str()).collect();
+    let archived: HashSet<&str> = b.configs.iter().map(|c| c.content_hash.as_str()).collect();
     let (anchors, missing_anchor_leaf) = collect_config_anchors(&b.events);
     if let Some(note) = missing_anchor_leaf {
         r.config_unresolved.push(note);
@@ -474,6 +733,182 @@ pub fn verify(b: &Bundle) -> Report {
     }
 
     r
+}
+
+/// The columns an erasure clears (spec §6), each with the first producer
+/// version whose erasure clears it. A row an older producer erased can still
+/// carry one: earlier releases cleared five, 0.2.1 the three after them, and
+/// 0.2.2 the stored response's digest, which no preimage consumes.
+const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
+    ("request_params", [0, 0, 0]),
+    ("response_summary", [0, 0, 0]),
+    ("evaluation_trace", [0, 0, 0]),
+    ("pii_detected", [0, 0, 0]),
+    ("metadata", [0, 0, 0]),
+    ("resource_uri", [0, 2, 1]),
+    ("prompt_name", [0, 2, 1]),
+    ("security_flags", [0, 2, 1]),
+    ("response_hash", [0, 2, 2]),
+];
+
+/// The value an erased row still carries in `column`, if any.
+fn cleared_column<'a>(a: &'a ActionRow, column: &str) -> Option<&'a Value> {
+    match column {
+        "request_params" => a.request_params.as_ref(),
+        "response_summary" => a.response_summary.as_ref(),
+        "evaluation_trace" => a.evaluation_trace.as_ref(),
+        "pii_detected" => a.pii_detected.as_ref(),
+        "metadata" => a.metadata.as_ref(),
+        "resource_uri" => a.resource_uri.as_ref(),
+        "prompt_name" => a.prompt_name.as_ref(),
+        "security_flags" => a.security_flags.as_ref(),
+        "response_hash" => a.response_hash.as_ref(),
+        _ => None,
+    }
+}
+
+/// `"0.2.1"` → `[0, 2, 1]`; a pre-release or build suffix is ignored. `None`
+/// for anything else, which then predates nothing.
+fn version_triple(v: &str) -> Option<[u64; 3]> {
+    let core = v.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let triple = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(triple)
+}
+
+/// Whether a block's header holds a value no chain writes: a number outside
+/// 1 to [`DOMAIN_MAX`], or a range that starts below slot 1, ends past
+/// [`DOMAIN_MAX`] or ends before it starts.
+fn header_out_of_domain(bl: &BlockRow) -> bool {
+    !in_domain(bl.block_number)
+        || bl.first_chain_version < 1
+        || bl.last_chain_version > DOMAIN_MAX
+        || bl.first_chain_version > bl.last_chain_version
+}
+
+/// Event type whose payload claims the slots of leaves that never landed
+/// (spec §9.3).
+const CHAIN_GAP_EVENT: &str = "proxy.chain_gap";
+
+/// Every array of a `proxy.chain_gap` payload whose entries claim a slot,
+/// with the leaf hash stamped into it and the hash it chained onto
+/// (spec §9.3).
+const CLAIM_PATHS: [&[&str]; 5] = [
+    &["insert_failed_non_buffered", "drops"],
+    &["by_reason", "buffer_overflow", "drops"],
+    &["by_reason", "return_to_front_overflow", "drops"],
+    &["by_reason", "max_retries_exceeded", "drops"],
+    &["system_event_drops", "drops"],
+];
+
+/// What claims state of one slot: its stamp, and the hash it chained onto
+/// when they say.
+struct Witness {
+    stamp: String,
+    prev: Option<String>,
+}
+
+/// The claims Level 1 reads, by slot: every entry of a `proxy.chain_gap`
+/// leaf that recomputed (an entry missing its slot or its hash, or with a
+/// `prev_hash` that is not a hash, claims nothing). A slot claims state two
+/// ways is no slot's witness, whatever the order they were read in, and so
+/// is one whose stamp the next slot's witness chains onto another way:
+/// nothing tells which is right (spec §9.3).
+fn level_one_witnesses(
+    events: &[EventRow],
+    recomputed_clean: &BTreeSet<i64>,
+    r: &mut Report,
+) -> BTreeMap<i64, Witness> {
+    let mut witnesses: BTreeMap<i64, Witness> = BTreeMap::new();
+    let mut disputed: BTreeSet<i64> = BTreeSet::new();
+    let mut without_prev = 0usize;
+    for e in events
+        .iter()
+        .filter(|e| e.event_type == CHAIN_GAP_EVENT && recomputed_clean.contains(&e.chain_version))
+    {
+        for path in CLAIM_PATHS {
+            let mut node = Some(&e.details);
+            for key in path {
+                node = node.and_then(|n| n.get(*key));
+            }
+            let Some(drops) = node.and_then(Value::as_array) else {
+                continue;
+            };
+            for drop in drops {
+                let (Some(slot), Some(stamp)) = (
+                    drop.get("chain_version").and_then(Value::as_i64),
+                    drop.get("stamp_hash").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if !in_domain(slot) {
+                    continue;
+                }
+                let prev = match drop.get("prev_hash") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(prev)) if !prev.is_empty() => Some(prev.clone()),
+                    Some(_) => continue,
+                };
+                if prev.is_none() {
+                    without_prev += 1;
+                }
+                if disputed.contains(&slot) {
+                    continue;
+                }
+                let witness = Witness {
+                    stamp: stamp.to_string(),
+                    prev,
+                };
+                match witnesses.entry(slot) {
+                    std::collections::btree_map::Entry::Vacant(free) => {
+                        free.insert(witness);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut held) => {
+                        let agrees = held.get().stamp == witness.stamp
+                            && match (&held.get().prev, &witness.prev) {
+                                (Some(mine), Some(theirs)) => mine == theirs,
+                                _ => true,
+                            };
+                        if agrees {
+                            if held.get().prev.is_none() {
+                                held.get_mut().prev = witness.prev;
+                            }
+                        } else {
+                            held.remove();
+                            disputed.insert(slot);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let contradicted: Vec<i64> = witnesses
+        .iter()
+        .filter(|(slot, witness)| {
+            slot.checked_add(1)
+                .and_then(|next| witnesses.get(&next))
+                .and_then(|after| after.prev.as_ref())
+                .is_some_and(|prev| *prev != witness.stamp)
+        })
+        .map(|(slot, _)| *slot)
+        .collect();
+    for slot in contradicted {
+        witnesses.remove(&slot);
+    }
+    if without_prev > 0 {
+        r.claim_notes.push(format!(
+            "{without_prev} claim(s) of a slot state no prev_hash, as producers wrote them \
+             before spec 0.2: the leaf before their slot is not held to them"
+        ));
+    }
+    witnesses
 }
 
 /// Event type carrying the active configuration's anchors (spec §9.3).
@@ -671,7 +1106,7 @@ fn recompute_leaf(
             EventLeaf {
                 prev_hash: prev,
                 chain_version: e.chain_version,
-                event_uid: &e.event_uid,
+                event_uid: e.event_uid.as_deref().unwrap_or_default(),
                 event_type: &e.event_type,
                 timestamp: &ts,
                 details_canonical_hash: &dch,
@@ -748,25 +1183,37 @@ fn resolve_params_hash(
     canonical_params_hash(a.request_params.as_ref())
 }
 
-/// `[3,4,5,9]` → `"3–5, 9"`. Input is ascending.
-fn ranges(slots: &[i64]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < slots.len() {
-        let start = slots[i];
-        let mut end = start;
-        while i + 1 < slots.len() && slots[i + 1] == end + 1 {
-            i += 1;
-            end = slots[i];
+/// The runs of slots in `[first, last]` that `held` — the ascending slots of
+/// the range some leaf holds — leaves empty. Computed from the rows, never
+/// slot by slot, so a range of any width costs what its leaves do.
+fn runs_without_leaf(held: &[i64], first: i64, last: i64) -> Vec<(i64, i64)> {
+    let mut runs = Vec::new();
+    // The next slot a run may start at; none past the top of the range.
+    let mut start = Some(first);
+    for &slot in held {
+        if let Some(from) = start.filter(|from| *from < slot) {
+            runs.push((from, slot - 1));
         }
-        out.push(if start == end {
-            start.to_string()
-        } else {
-            format!("{start}–{end}")
-        });
-        i += 1;
+        start = slot.checked_add(1);
     }
-    out.join(", ")
+    if let Some(from) = start.filter(|from| *from <= last) {
+        runs.push((from, last));
+    }
+    runs
+}
+
+/// `[(3, 5), (9, 9)]` → `"3–5, 9"`.
+fn format_runs(runs: &[(i64, i64)]) -> String {
+    runs.iter()
+        .map(|(from, to)| {
+            if from == to {
+                from.to_string()
+            } else {
+                format!("{from}–{to}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -774,12 +1221,35 @@ mod tests {
     use super::*;
 
     /// The fixtures only ever leave single empty slots, so the run-joining
-    /// branch is exercised here or nowhere.
+    /// branch is exercised here or nowhere. Runs come from the slots held,
+    /// never from walking the range.
     #[test]
     fn empty_slots_print_as_runs() {
-        assert_eq!(ranges(&[30]), "30");
-        assert_eq!(ranges(&[3, 4, 5, 9]), "3–5, 9");
-        assert_eq!(ranges(&[1, 2, 4, 5]), "1–2, 4–5");
+        assert_eq!(format_runs(&runs_without_leaf(&[], 30, 30)), "30");
+        assert_eq!(
+            format_runs(&runs_without_leaf(&[1, 2, 6, 7, 8, 10], 1, 10)),
+            "3–5, 9"
+        );
+        assert_eq!(format_runs(&runs_without_leaf(&[3], 1, 5)), "1–2, 4–5");
+        assert!(runs_without_leaf(&[4, 5, 6], 4, 6).is_empty());
+        assert_eq!(
+            runs_without_leaf(&[DOMAIN_MAX], 1, DOMAIN_MAX),
+            vec![(1, DOMAIN_MAX - 1)],
+            "a range as wide as the domain costs one held slot"
+        );
+    }
+
+    /// The exporter's version decides what an erased row may still carry, so
+    /// a version that does not read as one predates nothing.
+    #[test]
+    fn a_producer_version_reads_as_three_numbers_or_not_at_all() {
+        assert_eq!(version_triple("0.2.1"), Some([0, 2, 1]));
+        assert_eq!(version_triple("0.2"), Some([0, 2, 0]));
+        assert_eq!(version_triple("0.2.2-dev"), Some([0, 2, 2]));
+        assert_eq!(version_triple(""), None);
+        assert_eq!(version_triple("0.2.x"), None);
+        assert_eq!(version_triple("0.2.1.4"), None);
+        assert!(version_triple("0.2.0") < Some([0, 2, 1]));
     }
 
     /// RFC 4648 §10 vectors, which cover the three final-group shapes the
@@ -865,8 +1335,8 @@ mod tests {
                 "rules_fingerprint": rules,
             }),
             chain_version: cv,
-            chain_hash: String::new(),
-            event_uid: String::new(),
+            chain_hash: None,
+            event_uid: None,
             signature: None,
         };
         // The OLDER leaf first, deliberately. With the newest first, "the

@@ -5,14 +5,18 @@
 //! no private keys. Implements the STRUCTURAL (keyless) verification level;
 //! the ATTRIBUTION level is seed-keyed and out of scope by design (spec §8, §10).
 //!
-//! Exit codes: 0 = structural verification passed; 1 = a discrepancy was found;
-//! 2 = usage error or the bundle could not be read.
+//! Exit codes:
+//! - 0: structural verification passed;
+//! - 1: a discrepancy was found;
+//! - 2: usage error, or the bundle could not be read;
+//! - 3: no discrepancy, and gaps — slots no leaf holds — leave linkage
+//!   unproven at Level 1 (spec §10).
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use pylae_verify::bundle::Bundle;
-use pylae_verify::verify::{self, Report};
+use pylae_verify::verify::{self, Outcome, Report};
 use pylae_verify::SPEC_VERSION;
 
 fn main() -> ExitCode {
@@ -43,10 +47,10 @@ fn main() -> ExitCode {
     let report = verify::verify(&bundle);
     print_report(&bundle, &report);
 
-    if report.structural_passed() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    match report.outcome() {
+        Outcome::Ok => ExitCode::SUCCESS,
+        Outcome::Failed => ExitCode::from(1),
+        Outcome::Gaps => ExitCode::from(3),
     }
 }
 
@@ -64,9 +68,19 @@ fn section(title: &str, problems: &[String]) {
         println!("  [ok]   {title}");
     } else {
         println!("  [FAIL] {title}");
-        for p in problems {
-            println!("           - {p}");
-        }
+        list(problems);
+    }
+}
+
+fn list(lines: &[String]) {
+    for l in lines {
+        println!("           - {l}");
+    }
+}
+
+fn notes(lines: &[String]) {
+    for l in lines {
+        println!("  [note] {l}");
     }
 }
 
@@ -100,7 +114,18 @@ fn print_report(b: &Bundle, r: &Report) {
         "bundle manifest (SHA-256 of every file)",
         &r.manifest_problems,
     );
-    section("chain linkage (no gaps)", &r.linkage_gaps);
+    // A gap is not a discrepancy (spec §10): it is reported as what it is,
+    // under its own tag, and never as passing.
+    if r.linkage_gaps.is_empty() {
+        println!("  [ok]   chain linkage (no gaps)");
+    } else {
+        println!(
+            "  [gap]  chain linkage: slots no leaf holds — gaps at Level 1, not threaded \
+             (spec §10)"
+        );
+        list(&r.linkage_gaps);
+    }
+    notes(&r.claim_notes);
     let leaf_lines: Vec<String> = r
         .leaf_mismatches
         .iter()
@@ -111,15 +136,29 @@ fn print_report(b: &Bundle, r: &Report) {
                 .map(|l| format!("{l}: not recomputed")),
         )
         .collect();
-    section("leaf recomputation (all leaves re-hash)", &leaf_lines);
+    let leaf_title = "leaf recomputation (all leaves re-hash)";
+    if r.leaf_mismatches.is_empty()
+        && !r.leaves_not_recomputed.is_empty()
+        && r.genesis_error.is_none()
+        && !r.linkage_gaps.is_empty()
+    {
+        // Only the leaves after a gap went unchecked: not passing, and not
+        // a discrepancy either.
+        println!("  [gap]  {leaf_title}");
+        list(&leaf_lines);
+    } else {
+        section(leaf_title, &leaf_lines);
+    }
     section(
         "Merkle blocks (roots + actions_count binding)",
         &r.block_problems,
     );
+    notes(&r.block_notes);
     section(
         "tombstone consistency (GDPR erasure)",
         &r.tombstone_problems,
     );
+    notes(&r.erasure_notes);
     section(
         "forensic snapshots (inputs recompute their hash)",
         &r.snapshot_problems,
@@ -155,21 +194,20 @@ fn print_report(b: &Bundle, r: &Report) {
     );
 
     println!();
-    if r.structural_passed() {
-        println!(
+    match r.outcome() {
+        Outcome::Ok => println!(
             "RESULT: OK — structural integrity verified ({} leaves, {} blocks).",
             r.leaf_count, r.block_count
-        );
-    } else {
-        let issues = r.manifest_problems.len()
-            + r.linkage_gaps.len()
-            + r.leaf_mismatches.len()
-            + r.leaves_not_recomputed.len()
-            + r.block_problems.len()
-            + r.tombstone_problems.len()
-            + r.snapshot_problems.len()
-            + r.config_problems.len()
-            + usize::from(r.genesis_error.is_some());
-        println!("RESULT: FAILED — {issues} discrepancy(ies) found. This bundle is not intact.");
+        ),
+        Outcome::Gaps => println!(
+            "RESULT: GAPS — no discrepancy found, and {} gap(s) — slots no leaf holds — leave \
+             linkage unproven across them. Whether something explains them is a Level 2 \
+             question (spec §10).",
+            r.linkage_gaps.len()
+        ),
+        Outcome::Failed => println!(
+            "RESULT: FAILED — {} discrepancy(ies) found. This bundle is not intact.",
+            r.discrepancies()
+        ),
     }
 }

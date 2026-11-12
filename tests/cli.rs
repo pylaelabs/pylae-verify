@@ -46,9 +46,12 @@ fn a_leaf_that_was_not_recomputed_is_not_reported_under_ok() {
 
     let (code, report) = run(&dir.0);
 
-    assert_eq!(code, 1, "{report}");
+    // Slot 64 is a gap and 65 the leaf after it: unchecked, which is neither
+    // passing nor a discrepancy (spec §10).
+    assert_eq!(code, 3, "{report}");
+    let leaves = line(&report, "leaf recomputation");
     assert!(
-        line(&report, "leaf recomputation").contains("[FAIL]"),
+        leaves.contains("[gap]") && !leaves.contains("[ok]"),
         "{report}"
     );
     assert!(

@@ -15,6 +15,10 @@ use crate::canonical::sha256_hex;
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub files: Vec<ManifestEntry>,
+    /// The version of the Pylae product that wrote the bundle — the exporter's,
+    /// which is not necessarily the version that performed an erasure in it.
+    #[serde(default)]
+    pub tool_version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +87,24 @@ pub struct ActionRow {
     pub response_chain_timestamp: Option<String>,
     #[serde(default)]
     pub response_chain_hash: Option<String>,
+    // The columns an erasure clears (spec §6). Read only to check that an
+    // erased row no longer carries them; no leaf commits any of them.
+    #[serde(default)]
+    pub response_summary: Option<Value>,
+    #[serde(default)]
+    pub evaluation_trace: Option<Value>,
+    #[serde(default)]
+    pub pii_detected: Option<Value>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub resource_uri: Option<Value>,
+    #[serde(default)]
+    pub prompt_name: Option<Value>,
+    #[serde(default)]
+    pub security_flags: Option<Value>,
+    #[serde(default)]
+    pub response_hash: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,8 +127,13 @@ pub struct EventRow {
     pub timestamp: String,
     pub details: Value,
     pub chain_version: i64,
-    pub chain_hash: String,
-    pub event_uid: String,
+    /// Nullable on the wire: the export writes a slotted event row as it
+    /// finds it, and one without its hash or its uid is a leaf that does not
+    /// recompute, which the walk reports — never a bundle that cannot be read.
+    #[serde(default)]
+    pub chain_hash: Option<String>,
+    #[serde(default)]
+    pub event_uid: Option<String>,
     /// The `v1:`-prefixed HMAC tag of spec §8. Nullable: a leaf stamped
     /// without a signing context carries none.
     ///
@@ -147,7 +174,9 @@ pub struct BlockRow {
     pub block_number: i64,
     pub merkle_root: String,
     pub prev_block_merkle: Option<String>,
-    pub actions_count: u64,
+    /// Signed, so a header claiming a negative count is a block the verifier
+    /// reports rather than a bundle it cannot read.
+    pub actions_count: i64,
     pub first_chain_version: i64,
     pub last_chain_version: i64,
     pub last_chain_hash: String,

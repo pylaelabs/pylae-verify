@@ -800,6 +800,153 @@ fn an_empty_slot_at_the_tail_of_the_last_block_is_reported() {
     );
 }
 
+// ── Spec §9: blocks.jsonl, unique and ascending ────────────────────────────
+
+/// **Promise:** blocks out of order are a note, and are verified in
+/// ascending order; a `block_number` two rows hold fails, with a message of
+/// its own rather than only through the linkage it breaks.
+///
+/// **Kill mutations:** fail on the order; let a repeated number through.
+#[test]
+fn blocks_out_of_order_are_a_note_and_a_repeated_number_fails() {
+    let dir = TempBundle::from_dir(DEMO, "blocks-order");
+    let path = dir.path().join("blocks.jsonl");
+    let original = std::fs::read_to_string(&path).expect("read blocks.jsonl");
+    let mut lines: Vec<&str> = original.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 2, "premise: two blocks");
+    let number = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line).expect("a block row")["block_number"]
+            .as_i64()
+            .expect("its number")
+    };
+    let write = |lines: &[&str]| {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, &text).expect("write blocks.jsonl");
+        refix_manifest(dir.path(), "blocks.jsonl", text.as_bytes());
+        verify::verify(&Bundle::load(dir.path()).expect("load"))
+    };
+    let out_of_order = |r: &verify::Report| {
+        r.block_notes
+            .iter()
+            .any(|n| n.starts_with("blocks.jsonl is not"))
+    };
+
+    lines.sort_by_key(|l| number(l));
+    let ascending = write(&lines);
+    assert!(
+        ascending.structural_passed(),
+        "{:?}",
+        ascending.block_problems
+    );
+    assert!(!out_of_order(&ascending), "{:?}", ascending.block_notes);
+
+    lines.reverse();
+    let descending = write(&lines);
+    assert!(
+        descending.structural_passed(),
+        "{:?}",
+        descending.block_problems
+    );
+    assert!(out_of_order(&descending), "{:?}", descending.block_notes);
+
+    let repeated = number(lines[0]);
+    lines.push(lines[0]);
+    let r = write(&lines);
+    assert!(!r.structural_passed());
+    assert!(
+        r.block_problems.contains(&format!(
+            "block {repeated}: block_number appears 2 times in blocks.jsonl"
+        )),
+        "{:?}",
+        r.block_problems
+    );
+}
+
+// ── Spec §6: what an erased row may still carry ────────────────────────────
+
+/// **Promise:** an erased row that still carries a column the erasure clears
+/// is a partial erasure, and fails (spec §6) — unless the producer that
+/// exported the bundle predates clearing that column, which is a note: 0.2.1
+/// first cleared `resource_uri`, `prompt_name` and `security_flags`, 0.2.2
+/// the stored `response_hash`, and every release before them the other
+/// five. The exporter is not necessarily the producer that erased.
+///
+/// **Kill mutations:** let an erased row carry a cleared column; fail an
+/// older producer's row; forgive a column every producer clears.
+#[test]
+fn an_erased_row_that_still_carries_a_cleared_column_is_a_partial_erasure() {
+    let cases: [(&str, serde_json::Value, &str, bool); 5] = [
+        (
+            "resource_uri",
+            serde_json::json!("res://kept"),
+            "0.2.0",
+            false,
+        ),
+        (
+            "resource_uri",
+            serde_json::json!("res://kept"),
+            "0.2.1",
+            true,
+        ),
+        (
+            "request_params",
+            serde_json::json!({"kept": true}),
+            "0.2.0",
+            true,
+        ),
+        (
+            "response_hash",
+            serde_json::json!("ab".repeat(32)),
+            "0.2.1",
+            false,
+        ),
+        (
+            "response_hash",
+            serde_json::json!("ab".repeat(32)),
+            "0.2.2",
+            true,
+        ),
+    ];
+    for (n, (column, value, exporter, fails)) in cases.into_iter().enumerate() {
+        let dir = TempBundle::from_dir(DEMO, &format!("partial-erasure-{n}"));
+        let path = dir.path().join("actions.jsonl");
+        let original = std::fs::read(&path).expect("read actions.jsonl");
+        let mut id: Option<String> = None;
+        let tampered = rewrite_rows(&original, |v| {
+            if id.is_none() && !v["redacted_marker_hash"].is_null() {
+                id = v["id"].as_str().map(str::to_string);
+                v[column] = value.clone();
+            }
+        });
+        let id = id.expect("premise: the demo bundle erased an action");
+        std::fs::write(&path, &tampered).expect("write actions.jsonl");
+        refix_manifest(dir.path(), "actions.jsonl", &tampered);
+        let manifest = dir.path().join("MANIFEST.json");
+        let mut m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).expect("read"))
+                .expect("parse");
+        m["tool_version"] = exporter.into();
+        std::fs::write(&manifest, m.to_string()).expect("write MANIFEST.json");
+
+        let r = verify::verify(&Bundle::load(dir.path()).expect("load"));
+        let failed = r.tombstone_problems.contains(&format!(
+            "action {id}: erased, and still carries {column} (spec §6: a partial erasure)"
+        ));
+        let noted = r.erasure_notes.iter().any(|note| {
+            note.starts_with(&format!(
+                "action {id}: erased, and still carries {column}, which Pylae {exporter} "
+            ))
+        });
+        assert_eq!(
+            (failed, noted, r.structural_passed()),
+            (fails, !fails, !fails),
+            "{column} exported by {exporter}: {:?} / {:?}",
+            r.tombstone_problems,
+            r.erasure_notes
+        );
+    }
+}
+
 #[test]
 fn a_snapshots_file_on_disk_that_the_manifest_does_not_list_is_reported() {
     // `snapshots.jsonl` may be absent from an older export, but when it is
@@ -1147,7 +1294,9 @@ fn stored_hashes(dir: &Path) -> std::collections::BTreeMap<i64, String> {
         m.insert(e.chain_version, e.chain_hash.clone());
     }
     for e in &b.events {
-        m.insert(e.chain_version, e.chain_hash.clone());
+        if let Some(h) = &e.chain_hash {
+            m.insert(e.chain_version, h.clone());
+        }
     }
     m
 }
