@@ -197,6 +197,7 @@ pub struct ConfigRow {
 
 // ── The bundle ──────────────────────────────────────────────────────────────
 pub struct Bundle {
+    /// The folder as it was given, which is what the report prints.
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub identity: Identity,
@@ -206,27 +207,52 @@ pub struct Bundle {
     pub blocks: Vec<BlockRow>,
     pub configs: Vec<ConfigRow>,
     pub snapshots: Vec<SnapshotRow>,
+    /// What each file `MANIFEST.json` covers held when [`Bundle::load`] read
+    /// it: its SHA-256 and size, `None` when absent. The manifest is held to
+    /// these bytes, the ones the rows were parsed from, and no file is
+    /// opened twice.
+    covered: Vec<(&'static str, Option<(String, u64)>)>,
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
-}
-
-fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Result<T, String> {
+/// One file of the bundle, by a name spec §9 lists, read only if it is a
+/// regular file of the folder (spec §9.1): `None` when absent. A link of any
+/// kind, a folder, a device or a FIFO is refused unopened, and so is any
+/// file that cannot be read: the bundle is then unreadable.
+///
+/// The type is read without following a link (`symlink_metadata`). On
+/// Windows a junction or a symbolic link is a link, and a cloud placeholder
+/// or a compressed file is a regular file, as std reads them.
+fn read_bundle_file(dir: &Path, name: &'static str) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(name);
-    let bytes = read_file(&path)?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("parse {name}: {e}"))
-}
-
-/// Read a JSONL file into typed rows. A missing file is treated as empty
-/// (the exporter always writes the file, possibly zero-length).
-fn read_jsonl<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Result<Vec<T>, String> {
-    let path = dir.join(name);
-    if !path.exists() {
-        return Ok(Vec::new());
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "{name} is not a regular file of the bundle folder (a link, a folder, a device or \
+             a FIFO): not opened (spec §9.1)"
+        )),
+        Ok(_) => std::fs::read(&path)
+            .map(Some)
+            .map_err(|e| format!("{name}: {e}")),
     }
-    let bytes = read_file(&path)?;
-    let text = String::from_utf8(bytes).map_err(|e| format!("{name}: not UTF-8: {e}"))?;
+}
+
+fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) -> Result<T, String> {
+    let bytes = bytes.ok_or_else(|| format!("{name}: absent from the bundle folder"))?;
+    serde_json::from_slice(bytes).map_err(|e| format!("parse {name}: {e}"))
+}
+
+/// Parse a JSONL file into typed rows. An absent file is treated as empty
+/// (the exporter always writes the file, possibly zero-length); the manifest
+/// check reports a required one that is missing.
+fn parse_jsonl<T: for<'de> Deserialize<'de>>(
+    name: &str,
+    bytes: Option<&[u8]>,
+) -> Result<Vec<T>, String> {
+    let Some(bytes) = bytes else {
+        return Ok(Vec::new());
+    };
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("{name}: not UTF-8: {e}"))?;
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -255,32 +281,82 @@ const REQUIRED_FILES: [&str; 7] = [
 /// must be covered like any other.
 const OPTIONAL_FILES: [&str; 1] = ["snapshots.jsonl"];
 
+/// Whether `dir`, read without following a link, is a folder and not a link
+/// to one (spec §9.1). Its trailing separators are dropped first: with them,
+/// a POSIX `lstat` resolves the link it was asked not to follow.
+fn check_bundle_folder(dir: &Path) -> Result<(), String> {
+    let bare: PathBuf = dir.components().collect();
+    let meta = std::fs::symlink_metadata(&bare)
+        .map_err(|e| format!("cannot read the bundle folder {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "the bundle folder {} is a link (a symbolic link or a junction): not followed \
+             (spec §9.1). Pass the folder it points to, or copy it",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
+    Ok(())
+}
+
 impl Bundle {
-    /// Load and parse a bundle directory. Fails on any read or parse error.
+    /// Load and parse a bundle directory. Fails on any read or parse error,
+    /// and on a folder, or a file spec §9 lists, that is a link or not a
+    /// regular file (spec §9.1). Each file is read once.
     pub fn load(dir: &Path) -> Result<Self, String> {
-        if !dir.is_dir() {
-            return Err(format!("not a directory: {}", dir.display()));
+        check_bundle_folder(dir)?;
+        // Every file spec §9 lists is typed and read before any is parsed,
+        // so a link or an unreadable file leaves the bundle unreadable
+        // whichever file it is, `REPORT.md` included.
+        let manifest_bytes = read_bundle_file(dir, "MANIFEST.json")?;
+        let mut covered: Vec<(&'static str, Option<Vec<u8>>)> = Vec::new();
+        for name in REQUIRED_FILES.into_iter().chain(OPTIONAL_FILES) {
+            covered.push((name, read_bundle_file(dir, name)?));
         }
-        Ok(Self {
+        let bytes = |name: &str| {
+            covered
+                .iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, b)| b.as_deref())
+        };
+        let bundle = Self {
             dir: dir.to_path_buf(),
-            manifest: read_json(dir, "MANIFEST.json")?,
-            identity: read_json(dir, "identity.json")?,
-            actions: read_jsonl(dir, "actions.jsonl")?,
-            erasures: read_jsonl(dir, "erasures.jsonl")?,
-            events: read_jsonl(dir, "events.jsonl")?,
-            blocks: read_jsonl(dir, "blocks.jsonl")?,
-            configs: read_jsonl(dir, "config_archive.jsonl")?,
+            manifest: parse_json("MANIFEST.json", manifest_bytes.as_deref())?,
+            identity: parse_json("identity.json", bytes("identity.json"))?,
+            actions: parse_jsonl("actions.jsonl", bytes("actions.jsonl"))?,
+            erasures: parse_jsonl("erasures.jsonl", bytes("erasures.jsonl"))?,
+            events: parse_jsonl("events.jsonl", bytes("events.jsonl"))?,
+            blocks: parse_jsonl("blocks.jsonl", bytes("blocks.jsonl"))?,
+            configs: parse_jsonl("config_archive.jsonl", bytes("config_archive.jsonl"))?,
             // Absent on bundles exported before the file existed. Those
             // carry no `snapshot_hash` either, so the empty vec is the
             // truthful reading; a bundle that DOES commit to a snapshot
             // and ships no row is caught by the verifier, not here.
-            snapshots: read_jsonl(dir, "snapshots.jsonl")?,
-        })
+            snapshots: parse_jsonl("snapshots.jsonl", bytes("snapshots.jsonl"))?,
+            covered: covered
+                .iter()
+                .map(|(name, b)| (*name, b.as_deref().map(|b| (sha256_hex(b), b.len() as u64))))
+                .collect(),
+        };
+        Ok(bundle)
+    }
+
+    /// The SHA-256 and size of a file the manifest covers, as `load` read
+    /// it; `None` when the file is absent or `name` is none of them.
+    fn covered(&self, name: &str) -> Option<&(String, u64)> {
+        self.covered
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, d)| d.as_ref())
     }
 
     /// Verify every file listed in `MANIFEST.json` against its recorded
-    /// SHA-256 and byte length (spec §9.1). `MANIFEST.json` itself is written
-    /// last and is not among its own entries. Returns the list of mismatches.
+    /// SHA-256 and byte length (spec §9.1), over the bytes `load` read.
+    /// An entry may name only one of the files spec §9 lists, other than
+    /// `MANIFEST.json`, compared exactly; any other name is a discrepancy and
+    /// nothing is opened for it. Returns the list of mismatches.
     pub fn verify_manifest(&self) -> Vec<String> {
         let mut problems = Vec::new();
 
@@ -302,31 +378,38 @@ impl Bundle {
             }
         }
         for name in OPTIONAL_FILES {
-            if self.dir.join(name).exists() && !listed.contains(name) {
+            if self.covered(name).is_some() && !listed.contains(name) {
                 problems.push(format!("{name}: present but not listed in MANIFEST.json"));
             }
         }
         for e in &self.manifest.files {
-            if e.name == "MANIFEST.json" {
+            // Exactly one of the files spec §9 lists, and the path opened is
+            // that file's, never the entry's: nothing a bundle names is
+            // opened (spec §9.1).
+            let Some(name) = REQUIRED_FILES
+                .into_iter()
+                .chain(OPTIONAL_FILES)
+                .find(|n| *n == e.name)
+            else {
+                problems.push(format!(
+                    "{:?}: an entry naming no file of the bundle that MANIFEST.json covers \
+                     (spec §9.1): a discrepancy, not opened",
+                    e.name
+                ));
                 continue;
-            }
-            let path = self.dir.join(&e.name);
-            match read_file(&path) {
-                Ok(bytes) => {
-                    if bytes.len() as u64 != e.bytes {
-                        problems.push(format!(
-                            "{}: size {} != manifest {}",
-                            e.name,
-                            bytes.len(),
-                            e.bytes
-                        ));
+            };
+            match self.covered(name) {
+                Some((sha256, bytes)) => {
+                    if *bytes != e.bytes {
+                        problems.push(format!("{name}: size {bytes} != manifest {}", e.bytes));
                     }
-                    let got = sha256_hex(&bytes);
-                    if got != e.sha256 {
-                        problems.push(format!("{}: sha256 mismatch", e.name));
+                    if *sha256 != e.sha256 {
+                        problems.push(format!("{name}: sha256 mismatch"));
                     }
                 }
-                Err(err) => problems.push(err),
+                None => problems.push(format!(
+                    "{name}: listed in MANIFEST.json, and absent from the bundle folder"
+                )),
             }
         }
         problems

@@ -29,6 +29,8 @@ What this build does with input it was not written for:
 | A leaf produced under a domain separator other than the one in §3 | leaf recomputation fails; the bundle is reported **not intact** | spec §11 |
 | `blocks.jsonl` out of ascending `block_number` order | verified in ascending order; a note | spec §9 |
 | A `block_number` two rows of `blocks.jsonl` hold | a discrepancy, named as such | spec §9 |
+| A `MANIFEST.json` entry naming anything but one of the files spec §9 lists, or naming `MANIFEST.json` itself | a discrepancy; nothing is opened for it | spec §9.1 |
+| The bundle folder, or a file spec §9 lists, that is a link or not a regular file | rejected: unreadable, exit 2 | spec §9.1 |
 | A slot, a block number or a block range outside 1 to 2^53 − 1 | a discrepancy, and never read as a bound | `src/verify.rs` (`DOMAIN_MAX`) |
 | An event row with a slot and a `null` `event_uid` or `chain_hash` | a leaf that does not recompute, not an unreadable bundle | spec §9 |
 | A `proxy.chain_gap` claim with no `prev_hash` (written before product version 0.2.2) | read; a note says the leaf before its slot is not held to it | spec §9.3, §10 |
@@ -53,8 +55,9 @@ newer construction from a tampered one. Both fail.
     §9, the `params_hash` rule, is an example), new event types, new optional fields, and new
     `config_archive` kinds (an older verifier reports them as notes; see the table above).
   - **Major** — any change to a preimage, a domain separator, the canonical encodings (§2),
-    the Merkle construction (§7), or a field becoming required. Spec §11 already requires
-    the affected separator to be bumped in the same change.
+    the Merkle construction (§7), a field becoming required, or a new file in the bundle
+    (§9), whose entry a verifier of the same major version reports as a discrepancy. Spec
+    §11 already requires the affected separator to be bumped in the same change.
 - The conformance vectors (§2.3, §11.1) are normative. A change that alters them is a
   change to the construction.
 

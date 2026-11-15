@@ -744,6 +744,11 @@ exporter MAY instead emit the `+00:00` form directly; this spec pins the preimag
 ### 9.1 Integrity of the bundle itself
 Recompute `sha256` and `bytes` for every entry in `MANIFEST.json`; any mismatch means the
 bundle was altered after export. `MANIFEST.json` is written last and lists all other files.
+Each entry names one of the files §9 lists other than `MANIFEST.json`. For an entry, a
+verifier MUST NOT open any path but that file of the bundle folder: an entry naming anything
+else is a discrepancy. A verifier MUST NOT follow a link, or read anything but a regular file,
+in the bundle folder: it MUST reject a bundle whose folder is a link, or one of whose files
+that §9 lists is a link or not a regular file.
 
 ### 9.2 Config resolution
 Each `config_archive.jsonl` row carries at least `{ content_hash, kind, content }` — the

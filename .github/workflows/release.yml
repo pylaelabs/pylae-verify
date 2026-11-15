@@ -22,6 +22,8 @@ jobs:
           - { os: macos-latest,   target: x86_64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    # The tests run here too: a regression that hangs must not hold a runner.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,6 +57,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write   # create the GitHub release
       id-token: write   # OIDC token for cosign keyless signing
