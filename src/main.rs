@@ -9,8 +9,9 @@
 //! - 0: structural verification passed;
 //! - 1: a discrepancy was found;
 //! - 2: usage error, or the bundle could not be read;
-//! - 3: no discrepancy, and gaps — slots no leaf holds — leave linkage
-//!   unproven at Level 1 (spec §10).
+//! - 3: no discrepancy, and slots no leaf holds remain at Level 1: gaps
+//!   that leave linkage unproven, or a sealed block whose root is then not
+//!   judged (spec §10).
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -149,10 +150,22 @@ fn print_report(b: &Bundle, r: &Report) {
     } else {
         section(leaf_title, &leaf_lines);
     }
-    section(
-        "Merkle blocks (roots + actions_count binding)",
-        &r.block_problems,
-    );
+    let merkle_title = "Merkle blocks (roots + actions_count binding)";
+    if r.block_problems.is_empty() && !r.blocks_short_of_a_leaf.is_empty() {
+        // A root the evidence cannot judge is neither a mismatch nor
+        // verified (spec §10, Sealing): never under [ok].
+        println!(
+            "  [gap]  {merkle_title}: sealed block(s) {} hold a slot no leaf holds, their roots \
+             not judged (spec §10)",
+            r.blocks_short_of_a_leaf
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else {
+        section(merkle_title, &r.block_problems);
+    }
     notes(&r.block_notes);
     section(
         "tombstone consistency (GDPR erasure)",
@@ -199,12 +212,30 @@ fn print_report(b: &Bundle, r: &Report) {
             "RESULT: OK — structural integrity verified ({} leaves, {} blocks).",
             r.leaf_count, r.block_count
         ),
-        Outcome::Gaps => println!(
-            "RESULT: GAPS — no discrepancy found, and {} gap(s) — slots no leaf holds — leave \
-             linkage unproven across them. Whether something explains them is a Level 2 \
-             question (spec §10).",
-            r.linkage_gaps.len()
-        ),
+        Outcome::Gaps => {
+            let mut what = Vec::new();
+            if !r.linkage_gaps.is_empty() {
+                what.push(format!(
+                    "{} gap(s) — slots no leaf holds — leave linkage unproven across them",
+                    r.linkage_gaps.len()
+                ));
+            }
+            if !r.blocks_short_of_a_leaf.is_empty() {
+                what.push(format!(
+                    "sealed block(s) {} hold a slot no leaf holds, their roots not judged",
+                    r.blocks_short_of_a_leaf
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            println!(
+                "RESULT: GAPS — no discrepancy found, and {}. Whether something explains them \
+                 is a Level 2 question (spec §10).",
+                what.join("; ")
+            );
+        }
         Outcome::Failed => println!(
             "RESULT: FAILED — {} discrepancy(ies) found. This bundle is not intact.",
             r.discrepancies()

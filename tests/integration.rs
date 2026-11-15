@@ -1,17 +1,20 @@
 //! End-to-end verification against real `pylae chain export` bundles.
 //!
-//! Two fixtures, both regenerable from the producer's own tree rather than
+//! Two fixtures, both written by the producer's own export path rather than
 //! shipped as opaque blobs:
 //!
-//! * `demo-bundle` — breadth. A demo-scale export: 50 action leaves, 13
-//!   erasures, a signed event leaf, sealed Merkle blocks. Regenerate with
-//!   `PYLAE_FIXTURE_OUT=<dir> cargo test --bin pylae emit_demo_fixture --
-//!   --ignored` in the core repo.
+//! * `demo-bundle` — breadth, and frozen: the bundle Pylae 0.2.1 exported,
+//!   kept as the evidence an older producer left, which every later release
+//!   of this tool must still read. 50 action leaves, 13 erasures, a signed
+//!   event leaf, sealed Merkle blocks. It is never regenerated.
 //! * `conformance-bundle` — depth. Small, and carries the shapes a demo run
 //!   does not produce: a truncated request payload, a captured response leaf,
-//!   a non-empty snapshot hash with its inputs in `snapshots.jsonl`, and all
+//!   a non-empty snapshot hash with its inputs in `snapshots.jsonl`, all
 //!   four content-addressed config referents including **both** manifest
-//!   branches of spec §9.2. Regenerate with `emit_conformance_fixture`.
+//!   branches of spec §9.2, a signed leaf of each type spec 0.2 adds to the
+//!   signed list, and an action row whose only leaf is its response.
+//!   Regenerate with `PYLAE_FIXTURE_OUT=<dir> cargo test --bin pylae
+//!   emit_conformance_fixture -- --ignored` in the core repo.
 //!
 //! The tamper tests ship no third bundle. They copy a fixture into a temp
 //! directory, alter one value, and re-fix `MANIFEST.json` to match — modelling
@@ -765,39 +768,51 @@ fn an_empty_slot_inside_a_block_is_reported_even_when_its_root_recomputes() {
         "the re-sealed root must recompute, or this test proves nothing: {:?}",
         r.block_problems
     );
+    // Spec §10: the block is a gap, named, and its root not judged.
+    assert_eq!(r.blocks_short_of_a_leaf, [2], "{:?}", r.block_notes);
     assert!(
-        r.block_problems
+        r.block_notes
             .iter()
-            .any(|p| p == "block 2: slot(s) 30 in its range hold no leaf"),
+            .any(|n| n.starts_with("block 2: slot(s) 30 in its range hold no leaf")),
         "{:?}",
-        r.block_problems
+        r.block_notes
     );
+    assert_eq!(r.outcome(), verify::Outcome::Gaps);
 }
 
 #[test]
 fn an_empty_slot_at_the_tail_of_the_last_block_is_reported() {
-    // Extend the conformance bundle's only block to slot 6, one past the
-    // last leaf, and re-seal it. No leaf sits above slot 6, so there is no
+    // Extend the conformance bundle's only block to one slot past the last
+    // leaf, and re-seal it. No leaf sits above that slot, so there is no
     // linkage gap: without the slot check this bundle verifies clean.
     let dir = TempBundle::from_dir(CONFORMANCE, "tail-slot");
-    reseal_block(dir.path(), 1, Some(6));
+    let tail = stored_hashes(dir.path())
+        .keys()
+        .last()
+        .copied()
+        .expect("premise: the fixture holds leaves")
+        + 1;
+    reseal_block(dir.path(), 1, Some(tail));
 
     let r = verify::verify(&Bundle::load(dir.path()).expect("load"));
 
     assert!(
         r.linkage_gaps.is_empty(),
-        "no leaf above slot 6, so no linkage gap: {:?}",
+        "no leaf above slot {tail}, so no linkage gap: {:?}",
         r.linkage_gaps
     );
     assert!(!r.block_problems.iter().any(|p| p.contains("root mismatch")));
     assert!(!r.structural_passed());
+    // Spec §10: the block is a gap, named, and its root not judged.
+    assert_eq!(r.blocks_short_of_a_leaf, [1], "{:?}", r.block_notes);
     assert!(
-        r.block_problems
-            .iter()
-            .any(|p| p == "block 1: slot(s) 6 in its range hold no leaf"),
+        r.block_notes.iter().any(|n| n.starts_with(&format!(
+            "block 1: slot(s) {tail} in its range hold no leaf"
+        ))),
         "{:?}",
-        r.block_problems
+        r.block_notes
     );
+    assert_eq!(r.outcome(), verify::Outcome::Gaps);
 }
 
 // ── Spec §9: blocks.jsonl, unique and ascending ────────────────────────────
@@ -867,7 +882,7 @@ fn blocks_out_of_order_are_a_note_and_a_repeated_number_fails() {
 /// **Promise:** an erased row that still carries a column the erasure clears
 /// is a partial erasure, and fails (spec §6) — unless the producer that
 /// exported the bundle predates clearing that column, which is a note: 0.2.1
-/// first cleared `resource_uri`, `prompt_name` and `security_flags`, 0.2.2
+/// first cleared `resource_uri`, `prompt_name` and `security_flags`, 0.2.5
 /// the stored `response_hash`, and every release before them the other
 /// five. The exporter is not necessarily the producer that erased.
 ///
@@ -897,13 +912,13 @@ fn an_erased_row_that_still_carries_a_cleared_column_is_a_partial_erasure() {
         (
             "response_hash",
             serde_json::json!("ab".repeat(32)),
-            "0.2.1",
+            "0.2.4",
             false,
         ),
         (
             "response_hash",
             serde_json::json!("ab".repeat(32)),
-            "0.2.2",
+            "0.2.5",
             true,
         ),
     ];
@@ -1285,7 +1300,9 @@ fn stored_hashes(dir: &Path) -> std::collections::BTreeMap<i64, String> {
     let b = Bundle::load(dir).expect("load");
     let mut m = std::collections::BTreeMap::new();
     for a in &b.actions {
-        m.insert(a.chain_version, a.chain_hash.clone());
+        if let (Some(v), Some(h)) = (a.chain_version, &a.chain_hash) {
+            m.insert(v, h.clone());
+        }
         if let (Some(v), Some(h)) = (a.response_chain_version, &a.response_chain_hash) {
             m.insert(v, h.clone());
         }

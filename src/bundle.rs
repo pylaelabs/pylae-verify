@@ -43,7 +43,10 @@ pub struct Identity {
 #[derive(Debug, Deserialize)]
 pub struct ActionRow {
     pub id: String,
-    pub chain_version: i64,
+    /// The action leaf's slot. Null on a row whose only leaf is its response:
+    /// the chain stamped the response of an action it did not stamp (spec §9).
+    #[serde(default)]
+    pub chain_version: Option<i64>,
     pub agent_id: String,
     pub method: String,
     #[serde(default)]
@@ -73,7 +76,10 @@ pub struct ActionRow {
     /// Set on an erased action; drives tombstone resolution (spec §6).
     #[serde(default)]
     pub redacted_marker_hash: Option<String>,
-    pub chain_hash: String,
+    /// Null with `chain_version` on a response-only row. With a slot and no
+    /// hash, the row is a leaf that does not recompute.
+    #[serde(default)]
+    pub chain_hash: Option<String>,
     // Response-leaf fields (spec §5.4); all absent when no response was captured.
     #[serde(default)]
     pub response_chain_version: Option<i64>,

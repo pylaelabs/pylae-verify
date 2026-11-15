@@ -1,6 +1,6 @@
 # Pylae Evidence Format Specification
 
-*Version 0.1 (draft) · derived from the reference implementation at product version 0.2.0 · status: DRAFT, subject to change before the `pylae-verify` public release.*
+*Version 0.2 (draft) · derived from the reference implementation at product version 0.2.5 · status: DRAFT: while its major version is 0, any version of this document may change anything.*
 
 This document specifies the on-disk format and cryptographic construction of a Pylae
 **evidence bundle** — the output of `pylae chain export` — in enough detail for an
@@ -84,6 +84,15 @@ tokens apart, or take the token from the text itself. Several common ones do not
 `JSON.parse` and Go's `encoding/json` into `interface{}` both collapse `1` and `1.0` to one
 double. §2.3 publishes a vector that fails immediately on such a reader rather than at a
 customer's bundle, and §11 makes it a conformance requirement.
+
+**`f64le(n)` is the double nearest the token (normative).** The `0x43` payload is the
+IEEE-754 binary64 value nearest the token's exact decimal value, ties to even. That is also
+the value a producer's shortest-round-trip serializer writes back out. A reader whose
+decimal-to-double conversion is not correctly rounded misreads some full-precision tokens by
+one unit in the last place, and hashes a different value. For example, `serde_json` without
+its `float_roundtrip` feature misreads about one in ten of the doubles it writes itself. The
+failure is silent until a bundle happens to carry such a token, so a producer and a verifier
+MUST both read correctly rounded, or they agree only by luck.
 
 Object keys are always sorted; arrays preserve order.
 
@@ -195,7 +204,7 @@ All ASCII, raw bytes, no length prefix. Changing any string re-keys every artifa
 | Event UID — *attribution* | `pylae:event_uid:v1` |
 | Deployment Ed25519 key (HKDF info) — *attribution* | `pylae:deployment_sign:v1` |
 | Seed (HKDF **salt**, not info) — *attribution* | `pylae:seed:v1` |
-| WAL-intent row MAC — *attribution* | `pylae:wal_intent:v1` |
+| WAL-intent row MAC — *attribution* | `pylae:wal_intent:v2` |
 
 **Leaf-kind bytes** (second byte of every chain-leaf preimage):
 
@@ -301,9 +310,26 @@ the matching erasure event (`tombstone_hash`), and is folded into the erasure le
 
 **What the redaction clears, and what it cannot (normative).** The redaction nulls
 `request_params`, `response_summary`, `evaluation_trace`, `pii_detected`, `metadata`,
-`resource_uri`, `prompt_name` and `security_flags`, and sets the four `redacted_*` marker
-fields in the same transaction. A row carrying one set without the other is a partial
-erasure and MUST be surfaced.
+`resource_uri`, `prompt_name`, `security_flags` and `response_hash`, and sets the four
+`redacted_*` marker fields — `redacted_marker_hash`, `redacted_at`, `redacted_actor` and
+`redacted_reason` — in the same transaction. A row carrying one set without the other is a
+partial erasure and MUST be surfaced. The rule is exhaustive in both directions:
+
+- a row with any marker set MUST have all four set, MUST have all nine cleared columns
+  null, and MUST be the target of an erasure leaf (§5.2) — a marker with no erasure is an
+  erasure the chain never recorded;
+- a row that an erasure leaf targets MUST carry the markers.
+
+**Rows from earlier producers.** Producers before 0.2.1 did not clear `resource_uri`,
+`prompt_name` and `security_flags`, and producers before 0.2.5 did not clear `response_hash`.
+A verifier judges a bundle by the producer that exported it, `tool_version` in
+`MANIFEST.json`: an erased row that still carries a column its exporter did not yet clear is a
+note, not a discrepancy. The erasure leaf does not record which producer performed the
+erasure, so a row erased by an earlier producer and exported by a later one reads as a partial
+erasure: a limit of the format.
+
+Each failing row is surfaced once, naming what it lacks. These are Level 1 checks: every
+field they read is in the bundle and none needs a key.
 
 The boundary is not a policy choice: **a field committed by the action leaf preimage (§5.1)
 cannot be cleared without making that leaf unrecomputable.** Every field §5.1 folds is
@@ -341,7 +367,9 @@ recomputes `tombstone_hash` from the erasure event's own fields and:
 
 - **Verified** — recompute equals BOTH stored copies. The erasure is legitimate.
 - **Inconsistent** — recompute disagrees with either copy. MUST be surfaced.
-- **NotErased** — no marker / no matching event → ordinary path.
+- **NotErased** — neither a marker on the row nor an erasure event targeting it → ordinary
+  path. One without the other is not NotErased: it is the partial erasure the rule above
+  surfaces.
 
 The verdict is an integrity signal about the erasure record itself and MUST be reported on
 its own terms. Which stored value supplies the action's `params_hash` is a **separate**
@@ -374,8 +402,14 @@ block_root := hex(H( 0x01 || u64le(actions_count) || merkle_root_bytes ))
 ```
 where `merkle_root_bytes` are the 32 raw bytes of `merkle_root(leaves)`. A block whose stored
 `actions_count` does not match its leaf set fails — this closes CVE-2012-2459-class odd-leaf
-duplication. Each block row also carries `prev_block_merkle`, `first_chain_version` and
-`last_chain_version`.
+duplication. Each block row also carries `prev_block_merkle`, `first_chain_version`,
+`last_chain_version` and `last_chain_hash`.
+
+**Last chain hash (normative).** When one leaf alone holds a block's `last_chain_version`,
+the block's `last_chain_hash` MUST equal the `chain_hash` that leaf stores, and a block where
+it does not is not intact. Neither the block root nor `prev_block_merkle` covers
+`last_chain_hash`, so this comparison is the only check of it. Where no leaf holds that slot,
+or more than one does, what the slot lacks or doubles is what is reported (§10).
 
 **Membership (normative).** A leaf belongs to a block **if and only if its own chain slot
 falls in `[first_chain_version, last_chain_version]`**. The slot of the Response leaf (§5.4)
@@ -457,13 +491,54 @@ completeness; it is **not** part of the keyless guarantee.
   the same normalization §9 pins for leaves, and `events.jsonl` serializes it with a `Z`
   that a verifier MUST map back before rebuilding this preimage. `k_evt` lives in memory
   only, zeroized on drop, never persisted and never exported.
+
+  **Which events carry a signature (normative).** The `signature` column is not part of any
+  leaf (§5.3). Nulling it therefore breaks nothing at Level 1, and a verifier that treated
+  an unsigned row as merely unsigned would let anyone holding the bundle edit a signed
+  event, recompute the chain and drop the tag. So the set of signed types is part of the
+  format.
+
+  A deployment holds `k_evt` whenever it has an `instance_id`. A producer holding `k_evt`
+  signs every event whose `event_type` is in the list below. At Level 2, a listed event with
+  a null `signature` MUST be reported as a discrepancy, on the same footing as a tag that
+  does not verify. Events of any other type are unsigned by design; a verifier hashes them
+  without looking for a tag. Adding a type to this list is a minor version of this document
+  (a verifier that does not know the new type reads it as unsigned, which is the pre-change
+  behaviour). Removing one is a major version.
+
+  `actions.retention_backlog`, `agent.binding_released`, `agent.unauthenticated_claim`,
+  `api_key.lifecycle`, `apply.executed`, `approval_token.unsalted`,
+  `audit_chain.integrity_check_failed`, `audit_chain.integrity_restored`, `auto_remediation`,
+  `auto_remediation_dismissed`, `chain.audit_completed`, `chain.finding_observed`,
+  `chain.gap_attested`, `chain.identity_upgraded`, `chain.snapshot_read_failed`,
+  `chain.tombstone_inconsistency`, `chain.unattributed_rows`, `chain.writer_changed`,
+  `compliance.chain_indeterminate_threshold_exceeded`, `compliance.config_active`,
+  `compliance.full_recompute_costly`, `contract.changed`, `cost_ceiling.config_changed`,
+  `dismissal.created`, `escalation.approval_attempt_failed`,
+  `escalation.approval_attempts_limited`, `escalation.approved`, `escalation.expired`,
+  `escalation.rejected`, `escalation.token_regenerated`, `escalation.token_revealed`,
+  `gdpr_erasure`, `kill_switch.journal_recovered`, `kill_switch_activated`,
+  `kill_switch_deactivated`, `license.cached_grant_boot`,
+  `license.host_secret_blob_refreshed`, `manifest.runtime_coverage`, `parasitic_detected`,
+  `pii.detected`, `pin.demoted_pending_revalidation`, `pin.persist_failed`,
+  `pin.revalidated_to_quarantined`, `pin.revalidated_to_trusted`, `policy.changed`,
+  `policy.engine_behind`, `policy.engine_caught_up`, `policy_deleted`, `policy_disabled`,
+  `policy_enabled`, `posture_auto_changed`, `posture_changed`, `posture_reset_to_auto`,
+  `proxy.agent_status_indeterminate`, `proxy.boot`, `proxy.boot_without_defenses`,
+  `proxy.buffer_gap_window`, `proxy.chain_gap`, `proxy.panic`, `proxy.payload_truncated`,
+  `proxy.response_leaf_withheld`, `proxy.store_degraded`, `proxy.store_recovery`,
+  `proxy.upstream_delivery_indeterminate`, `server_quarantine.blocked`,
+  `server_quarantine.captured_post_facto`, `storage.log_truncation_receipt`, `tool_excluded`.
+
+  `compliance.full_recompute_costly` stays listed although producers no longer emit it:
+  removing a type is a major version.
 - **`event_uid`** := the first 32 characters of
   `hex(SHA-256("pylae:event_uid:v1" || k_evt || event_preimage))` — the same preimage
   bytes, with the key **inside the hash** rather than used as an HMAC key. Opaque without
   the key, and no substitute for the signature: it is an identifier, not a proof.
-- **Gap attribution.** A slot whose leaf was stamped but whose destination row never landed
-  is attributed by a signed chain-gap event carrying the orphaned `stamp_hash`, which lets a
-  verifier re-anchor linkage across the gap instead of stopping. What that record proves is
+- **Gap attribution.** A slot whose leaf was stamped but whose row never landed is explained
+  by a signed chain-gap event that names it with the `stamp_hash` its leaf was given (§9.3):
+  the record threads linkage through the slot, or records it as dropped (§10). What that record proves is
   qualified by tier, and the qualification is the same one this section opens with.
   **On Pro it establishes that the attribution came from the deployment holding the host
   secret. On Free it establishes nothing about who wrote it.**
@@ -472,7 +547,7 @@ completeness; it is **not** part of the keyless guarantee.
   the hash that keeps linkage verifiable across the slot. It does **not** survive an
   adversary holding the bundle. That adversary holds the seed, and can mint the same record
   for a slot they emptied themselves. A conforming verifier reading a Free bundle MUST
-  report an attributed gap as *attributed, origin not authenticated* — never as *verified*,
+  report what such a record explains as *origin not authenticated* — never as *verified*,
   and never as evidence that the slot was lost rather than removed.
   This record lives in this layer, not in §§1–7: the keyless guarantees are unaffected by
   it, and a verifier that ignores the attribution entirely still reports the gap.
@@ -484,8 +559,9 @@ completeness; it is **not** part of the keyless guarantee.
   the value is the hash of a leaf the deployment ever stamped. A producer that cannot
   authenticate the record MUST leave the slot unexplained, which is the honest verdict and
   the one a verifier already knows how to report. Pylae authenticates the record with an
-  HMAC over its four columns plus the deployment fingerprint, under the same key that signs
-  the events (domain-separated as `pylae:wal_intent:v1`); the tier qualification above
+  HMAC over its five columns (`chain_version`, `leaf_kind`, `natural_id`, `chain_hash` and
+  `prev_hash`) plus the deployment fingerprint, under the same key that signs the events
+  (domain-separated as `pylae:wal_intent:v2`); the tier qualification above
   applies unchanged, since a tag is worth exactly what the seed behind it is worth.
   **A tag alone establishes origin, not freshness.** A producer that mints one per
   write-ahead record and deletes the record when the write lands leaves each record
@@ -497,8 +573,9 @@ completeness; it is **not** part of the keyless guarantee.
   NOT read an attributed gap as proof that the slot was lost rather than removed.
   Pylae's producer binds freshness outside the store: a slot is explained only if the
   deployment listed it as outstanding in an authenticated record kept beside the key,
-  never in the database, and populated only from what the running process opened
-  first-hand. What that leaves is a slot settled after the last checkpoint of a run that
+  never in the database, and populated only from what the deployment's own processes
+  opened first-hand: what the running process opened, and what the previous run's record
+  listed and its boot could not settle. What that leaves is a slot settled after the last checkpoint of a run that
   then dies uncleanly, and the standing fact that whoever holds the producer's
   filesystem holds its key.
 - **Insurability report (Ed25519).** The one artifact designed for asymmetric third-party
@@ -523,12 +600,13 @@ completeness; it is **not** part of the keyless guarantee.
   **`signing_pubkey` is not in the preimage, and that bounds what the signature proves.**
   A verifier checking the report against the key the report itself carries learns that
   those bytes were signed by *some* key — not by this deployment's. Establishing origin
-  requires knowing the deployment's public key beforehand, or checking `fingerprint`
-  against a bundle from the same deployment; `fingerprint` **is** covered. This format
-  does not anchor the public key to the chain, and a reader should not treat the report
-  as self-authenticating.
+  requires knowing the deployment's public key beforehand. Checking `fingerprint` against
+  a bundle from the same deployment does not establish it: `fingerprint` is covered, but it
+  is not secret — `identity.json` carries it as `stored_seed_fingerprint` — so a report
+  signed under any key can carry the right one. This format does not anchor the public key
+  to the chain, and a reader should not treat the report as self-authenticating.
 
-**Roadmap (out of scope for v0.1):** signing block roots with the Ed25519 deployment key
+**Roadmap (out of scope for this version):** signing block roots with the Ed25519 deployment key
 and/or anchoring roots to an RFC 3161 timestamp or transparency log would extend
 independent verification to anti-operator tamper. Until then, do not claim a third party can
 prove the operator did not recompute their own chain.
@@ -541,9 +619,9 @@ prove the operator did not recompute their own chain.
 
 | File | Contents |
 |---|---|
-| `blocks.jsonl` | one sealed block per line |
-| `actions.jsonl` | action leaves, ordered by `chain_version` ascending |
-| `events.jsonl` | signed event leaves |
+| `blocks.jsonl` | one sealed block per line, each `block_number` once, by `block_number` ascending |
+| `actions.jsonl` | the action rows the chain holds an action leaf of, by `chain_version` ascending; then the rows whose only leaf is their response, by `response_chain_version` ascending (below) |
+| `events.jsonl` | every event row that holds a slot, whatever its type, by `chain_version` ascending from the lowest |
 | `snapshots.jsonl` | the forensic snapshot behind every non-empty `snapshot_hash` |
 | `erasures.jsonl` | erasure leaves (an erased action's cleared content appears nowhere; the row itself still ships in `actions.jsonl`, emptied) |
 | `config_archive.jsonl` | content-addressed referents (see §9.2) |
@@ -563,13 +641,37 @@ lists (`actions.jsonl` in particular serializes the whole action row, operationa
 included), and a verifier MUST ignore fields it does not know rather than reject the line.
 An unknown field is not a conformance failure; a **missing** listed field is.
 
-- **`actions.jsonl`:** `id`, `chain_version`, `agent_id`, `method`, `tool_name` (nullable),
+**One reading per byte (normative).** A JSON object that repeats a member name, at any
+depth, is malformed. This holds in every bundle file and in every JSON document a bundle
+embeds as a string (`config_archive.jsonl` `content`, a manifest's JWS payload). A verifier
+MUST reject it and MUST NOT pick one of the values. Common parsers keep the last value
+silently and some keep the first. So a repeated key inside a hashed value such as
+`request_params` can recompute cleanly under one reader while showing a different value to
+another. The leaf would then vouch for a reading that the person holding the file does not
+see. A producer never emits a repeated name, because it serializes from a map. A repeated
+name is therefore not a variant to tolerate: the file was written by something other than
+the producer.
+
+- **`actions.jsonl`:** `id`, `chain_version` (nullable, below), `agent_id`, `method`, `tool_name` (nullable),
   `request_params` (nullable object), `request_params_raw_hash` (nullable), `decision`,
   `decision_source` (nullable), `policy_id` (nullable), `server_id`, `timestamp`,
   `request_params_truncated` (nullable → `false`), `request_params_original_size`
-  (nullable → `0`), `redacted_marker_hash` (set on erased actions), `chain_hash`, plus
+  (nullable → `0`), the four erasure markers `redacted_marker_hash`, `redacted_at`,
+  `redacted_actor` and `redacted_reason` (nullable; set together on erased actions), the
+  nine columns an erasure clears (§6: `request_params` above, plus `response_summary`,
+  `evaluation_trace`, `pii_detected`, `metadata`, `resource_uri`, `prompt_name`,
+  `security_flags`, `response_hash`, each nullable), `chain_hash` (nullable, below), plus
   response-leaf fields `response_chain_version`, `response_raw_hash`, `response_truncated`,
   `response_original_size`, `response_chain_timestamp`, `response_chain_hash`.
+  - **A response without its action leaf (normative for the producer).** The chain can
+    stamp the response of an action it did not stamp. After the rows with an action leaf,
+    the file carries every action row whose only leaf is its response leaf, an action with no
+    `chain_version`: `chain_version` and
+    `chain_hash` null, `response_chain_version` set, by `response_chain_version` ascending.
+    Such a row has no action leaf, and its response leaf is read as any other (§5.4). A row
+    with `chain_version` set and `chain_hash` null is a leaf that does not recompute. A row
+    with neither `chain_version` nor `response_chain_version` holds no leaf: no producer
+    writes one, and a verifier MUST report it as a discrepancy.
   - `params_hash` (§5.1) is **derived**, by this rule (normative):
     1. when `request_params_truncated` is true → `request_params_raw_hash`. Past the
        producer's truncation threshold `request_params` holds a `{"truncated": true,
@@ -613,19 +715,26 @@ An unknown field is not a conformance failure; a **missing** listed field is.
 - **`erasures.jsonl`:** `target_action_id`, `actor`, `reason`, `timestamp`, `chain_version`,
   `tombstone_hash`, `original_params_hash`, `chain_hash`.
 - **`events.jsonl`:** `id`, `event_uid`, `event_type`, `timestamp`, `details` (object),
-  `signature` (nullable), `chain_version`, `chain_hash`.
+  `signature` (nullable), `chain_version`, `chain_hash`. The file carries every event row
+  that holds a slot, whatever its type and wherever the slot is: an event of a type that is
+  never stamped, or one in a slot below 1, is no leaf the producer wrote, and a verifier
+  finds it only if the bundle carries it. `event_uid` and `chain_hash` are null on a row
+  that lacks them, which a verifier reports as a leaf that does not recompute.
   `details_canonical_hash` (§5.3) = `canonical_value_hash(details)`, and `signature` is the
   `v1:`-prefixed tag §8 specifies — the column Level 2 verifies, without which an
   attributed gap cannot be checked at all.
   - `details` is opaque to the leaf hash — it is fed to `write_value` whole — but it is **not**
-    opaque to verification. Three event types carry payloads that §9.2 and §10 tell a verifier
+    opaque to verification. Four event types carry payloads that §9.2 and §10 tell a verifier
     to read; **§9.3 gives their shape**. Every other event type's `details` is informational and
     a verifier hashes it without interpreting it.
 - **`blocks.jsonl`:** `block_number`, `merkle_root` (this **is** the `actions_count`-bound
   block root of §7), `prev_block_merkle` (nullable), `actions_count`, `first_chain_version`,
   `last_chain_version`, `last_chain_hash`. `first_chain_version` and `last_chain_version` are
   **normative**: together they are the block's slot range, and §7 Membership decides from them
-  alone which leaves the verifier folds into the root.
+  alone which leaves the verifier folds into the root. A producer writes each `block_number`
+  once, by `block_number` ascending (normative for the producer). A verifier MUST report a
+  `block_number` two lines hold as a discrepancy; it MAY verify a file out of order by
+  sorting it, and reports the order as a note.
 
 **Timestamp normalization.** The chain leaf commits the timestamp in the deployment's
 `to_rfc3339()` form (explicit `+00:00` offset); the JSON export serializes `DateTime<Utc>`
@@ -712,10 +821,20 @@ verifies. Top-level keys are `total_dropped`, `first_dropped_at`, `last_dropped_
 insert_failed_non_buffered: { count: integer, drops: [ … ] }
   each drop — consumed:     { chain_version: integer,
                               stamp_hash:    64-char hex — the consumed slot's leaf hash,
+                              prev_hash:     64-char hex, null or absent — the hash that
+                                             stamp chained onto, the slot before's,
                               attempted_at:  RFC 3339,
-                              identifying:   { leaf_kind: string, … } }
+                              identifying:   { leaf_kind: string,
+                                               audited_mutation: true, or absent, … } }
   each drop — informational: { source: "live" | "boot_replay" }
 ```
+
+`identifying.audited_mutation` is `true` only on a `system_event` whose row was to land with
+an audited change it records, in one write.
+
+Each of the five groups whose entries claim a slot — `insert_failed_non_buffered`, the three
+`by_reason` buckets and `system_event_drops` — carries, for the slot it claims, the
+`stamp_hash` its leaf was given and the `prev_hash` that stamp chained onto.
 
 `identifying.leaf_kind` names what the missing leaf would have been — `action`, `erasure`,
 `response`, `system_event`, `boot_event`, `panic_event`, `chain_gap_event`. The remaining
@@ -751,33 +870,57 @@ object:
 by_reason: { buffer_overflow | return_to_front_overflow | max_retries_exceeded:
              { count: integer, drops: [ … ] } }
   each drop — consumed:      { chain_version: integer, or null when the producer did not know it,
+                               stamp_hash:    64-char hex, or null — the dropped leaf's hash,
+                               prev_hash:     64-char hex, null or absent — the hash it chained onto,
                                attempted_at:  RFC 3339 — the dropped leaf's own time }
-  each drop — informational: { stamp_hash, agent_id, server_id, method, tool_name }
+  each drop — informational: { agent_id, server_id, method, tool_name }
 
 system_event_drops: { count: integer, drops: [ … ] }
   each drop — consumed:      { chain_version: integer,
+                               stamp_hash:    64-char hex — the dropped event's hash,
+                               prev_hash:     64-char hex, null or absent — the hash it chained onto,
                                dropped_at:    RFC 3339 — the dropped event's own time,
                                reason:        "buffer_overflow" | "return_to_front_overflow"
                                               | "max_retries_exceeded" }
-  each drop — informational: { stamp_hash, event_type, actor, target_type, target_id }
+  each drop — informational: { event_type, actor, target_type, target_id }
 ```
 
-A slot named in either is attributed to that reason and, where the seed can be rebuilt from
-the bundle, reads *attributed, origin not authenticated* like any other attributed gap (§8).
-It is not the attribution §10 threads linkage through: a verifier MUST NOT take these drops'
-`stamp_hash` as a predecessor hash, and the leaf after such a slot is re-anchored as after any
-other gap. Two or more signed claims on one slot that the date rule below leaves standing make
-it *ambiguous* rather than attributed, and a slot that `insert_failed_non_buffered` names is resolved by that record whatever else
-claims it.
+A slot named in either records a drop: the leaf was stamped, and the producer gave up on its
+row. Where the seed can be rebuilt from the bundle, it reads *origin not authenticated* like
+anything a record explains (§8).
 
-A drop dated later than the first leaf after its slot in chain order — of any kind, and in a
-run of lost slots the first slot that holds a leaf — SHOULD NOT attribute the slot: the
-explanation would postdate what it explains. A leaf's date is its `timestamp`, or its
-`response_chain_timestamp` for a response. A slot with no later leaf is not checked. The rule
-does not apply to `insert_failed_non_buffered`, whose `attempted_at` is when the evidence was
-written and whose `stamp_hash` the recompute checks instead. A `by_reason` drop whose
-`chain_version` is null or absent names no slot; a verifier MAY show it beside a nearby gap,
-need not show one whose `method` is empty, and MUST NOT attribute a gap with it.
+A drop explains its slot only with its `stamp_hash`, and then whatever its date: a drop is
+dated by the leaf it lost, which concurrency can place after the leaf that follows it. A
+`by_reason` drop whose `chain_version` or `stamp_hash` is null or absent explains nothing; a
+verifier MAY show it beside a nearby gap, need not show one whose `method` is empty, and MUST
+NOT explain a gap with it.
+
+**What a record explains (normative).**
+- **Each drop entry is one record.** The same slot named twice is two records. This holds
+  whether the two entries are in one event or two, in the same group or different ones, and
+  with the same reason or different ones.
+- **Which records count.** A record counts only from a `proxy.chain_gap` leaf whose signature
+  verifies under the identity the deployment held at that leaf (§8), and that holds a slot of
+  1 or more above the slot the record names. There is no rule of dates.
+- **The class.** A slot that `insert_failed_non_buffered` names is **threaded** when the lost
+  leaf recorded nothing that happened — an erasure, or a `system_event` whose
+  `identifying.audited_mutation` is `true`, whose row was to land with what it records — and
+  **dropped** otherwise: an action, a response, any other event. A slot a `by_reason` or a
+  `system_event_drops` record names is dropped. Records of one slot that agree join, and the
+  slot takes the first class among them in this order: threaded, then dropped.
+- **Both neighbours.** A record binds the slots beside its own: the leaf of the slot before,
+  or the stamp a record states for it, is held to the record's `prev_hash`, and the leaf of
+  the slot after is recomputed against its `stamp_hash`. A leaf that is not what a record
+  says is a leaf mismatch; the record is still read. In a run of consecutive recorded slots,
+  each stamp is held this way to the `prev_hash` of the record after it. A record with no
+  `prev_hash`, as producers before product version 0.2.2 wrote them, leaves the slot before
+  it unchecked, and a verifier says so.
+- **Conflicts.** Records that state one slot's `stamp_hash` or `prev_hash` two ways, and a
+  record whose `stamp_hash` the `prev_hash` of the record of the next slot or the
+  `before_hash` of a loss attested from the next slot states another way, are no record of
+  the slot. A verifier MUST NOT choose one by the order they appear in: two orderings of the
+  same evidence would then reach two verdicts. The slot reads as attested if an attestation
+  covers it, and as unexplained otherwise.
 
 > **Anti-wildcard rule (normative).** A bucket whose `count` is greater than zero and whose
 > `drops` array is empty is a **synthesised wildcard**: a claim to explain slots without
@@ -794,8 +937,10 @@ need not show one whose `method` is empty, and MUST NOT attribute a gap with it.
 > consumed. Pylae's own verifier also sets aside the whole event when `by_reason` is absent or
 > not an object, when a `by_reason` bucket has no `drops` array, when another group claims a
 > `count` above zero with no `drops` array, when an `insert_failed_non_buffered` drop's
-> `stamp_hash` is empty or not a string, when a drop's `attempted_at` or `dropped_at` is present
-> but not RFC 3339, when a `chain_version` in `insert_failed_non_buffered` or
+> `stamp_hash` is empty or not a string, when a drop of any group carries a `stamp_hash` or a
+> `prev_hash` that is neither null nor a non-empty string, when an
+> `insert_failed_non_buffered` drop's `identifying.audited_mutation` is present and not a
+> boolean, when a drop's `attempted_at` or `dropped_at` is present but not RFC 3339, when a `chain_version` in `insert_failed_non_buffered` or
 > `system_event_drops` is not an integer, and when `identifying` is not an object or its
 > `leaf_kind` not a string. A verifier SHOULD do the same, so that two verifiers reach one
 > verdict on one payload. An earlier text of this rule listed `identifying.leaf_kind` without
@@ -803,9 +948,11 @@ need not show one whose `method` is empty, and MUST NOT attribute a gap with it.
 > other groups carry no `identifying` object.
 
 **`chain.gap_attested`** — the operator's declaration that a run of slots nothing explains was
-lost. The producer writes it only when an operator asks, at a boot that refused to start over
-those slots, and it writes one event per run, signed and stamped above the run. §10 makes it
-Level 2 material, like `proxy.chain_gap`. Consumed fields, all required:
+lost. The producer writes it only when an operator asks, with the token a boot printed on
+finding those slots: on the command line of the next boot after one that refused to start over
+them, or to the control plane of a `pylae start` that holds the chain without serving until they
+are attested. It writes one event per run, signed and stamped above the run. §10 makes it Level 2
+material, like `proxy.chain_gap`. Consumed fields, all required:
 
 ```
 lost_from:      integer, at least 1 — the first lost slot
@@ -817,6 +964,17 @@ resume_digest:  string — that occupant's content digest (below)
 reason:         non-empty string — why the operator says the slots were lost
 ```
 
+A `chain.gap_attested` payload may also carry `before_hash`, written since product version
+0.2.2: the hash of slot
+`lost_from − 1` as the boot that attested the run held it, a leaf's or a stamp a record states.
+A Level 2 verifier holds that slot to it: a leaf there that is not what `before_hash` says is a
+mismatch, and a record of that slot whose `stamp_hash` it contradicts is no record of the slot
+(above). An attestation without it binds only the side after the run.
+
+The payload also carries `channel`, how the operator asked: `cli` on the command line of the
+boot, `api` on the control plane of a boot holding the chain for it, with `key_id`, the API key
+that sent it. Neither is consumed.
+
 The occupant of `resume_version` has no predecessor to recompute against, so the attestation
 binds it. For a leaf, `resume_digest` is its leaf hash (§5) recomputed with the ASCII string
 `pylae:gap-attested` as predecessor hash and `resume_version − 1` as predecessor version; for a
@@ -827,16 +985,20 @@ attested. Other attested slots may sit between `lost_to` and `resume_version`.
 
 A payload missing a listed field, or with `lost_from` above `lost_to`, `resume_version` at or
 below `lost_to`, or `resume_version` not below the event's own slot, is malformed, and a
-verifier MUST set the whole event aside. The date rule above does not apply: an attestation
-always postdates the run it attests.
+verifier MUST set the whole event aside. An attestation always postdates the run it attests,
+and nothing here reads a date.
 
 **`compliance.config_active`** — the anchor for the active configuration (§9.2). Consumed
 fields: `manifest.manifest_hash` and `rules_fingerprint`, both lowercase hex. The payload also
 carries `manifest` metadata (`kid`, `schema_version`, `issued_at`, `expires_at`, `source`),
 the active `thresholds`, and `shipped_defaults_delta` — per-axis `(current, shipped)` pairs
 for any threshold the deployment relaxed below the shipped baseline, which an auditor reads
-directly rather than by resolving the manifest. A deployment with no usable identity emits no
-such event; its absence is reported as "no anchor for this window", never as "no divergence".
+directly rather than by resolving the manifest. With a host secret it also carries
+`config_file_hmac`, lowercase hex of an HMAC-SHA256 over the bytes of the `pylae.yaml` the boot
+read, keyed with HKDF-SHA256 of the host secret alone (salt `pylae:config_digest:v1`, empty info,
+32 bytes): only a holder of the secret can check a file against it, and it is not consumed. A
+deployment with no usable identity emits no such event; its absence is reported as "no anchor
+for this window", never as "no divergence".
 
 **`pin.demoted_pending_revalidation`** — a tool pin that stopped being trusted because the
 rule set moved under it. Consumed fields: `server_name`, `tool_name`, `prev_rules_version`,
@@ -845,51 +1007,85 @@ fingerprints and may be resolved against `config_archive.jsonl` exactly like the
 §9.2 — but see the note there: they surface only for pins that were demoted, so they are not
 a complete pin list and MUST NOT be read as one.
 
+**Other signed records.** Every other listed type (§8) carries a `details` no verification
+step consumes beyond the leaf hash and the signature, and a verifier hashes it without
+interpreting it. Among them: `chain.writer_changed`, the new owner's record of how it took the
+chain, which says how the previous owner left (`handover`, an additive field) or why its slot
+was taken (`reclaimed_because`, additive too); `actions.retention_backlog`, a retention pass that left rows past their
+horizon, with its `reason`; `chain.audit_completed`, the record of a full audit a running
+deployment made; `chain.finding_observed`, what the live check saw that the record did not yet
+hold; and `storage.log_truncation_receipt`, a truncation of the write-ahead log and the erasures
+it covers.
+
 ---
 
 ## 10. Verification levels (what a verifier reports)
 
 - **Level 1 — STRUCTURAL (keyless, always available).** Recompute every leaf hash (§5) in
   `chain_version` order, checking each `prev_hash` links to the predecessor (first → genesis
-  §4); recompute every block's Merkle and block root (§7); enforce the tombstone rule (§6)
-  and config resolution (§9.2); verify `MANIFEST.json` (§9.1). This is fully independent and
-  proves **structural integrity**: the chain is internally consistent and no leaf, ordering,
-  block, or anchored config was altered without detection.
+  §4); recompute every block's Merkle and block root, and hold its `last_chain_hash` to its
+  last leaf (§7); enforce the tombstone rule (§6) and config resolution (§9.2); verify
+  `MANIFEST.json` (§9.1). Level 1 concludes one of three:
+  - **PASSED** — every check holds, and every slot up to the highest a leaf holds holds one;
+  - **GAPS** — no check fails, and slots no leaf holds remain. A gap is neither passed nor
+    failed: whether something explains it is Level 2's question;
+  - **FAILED** — a check does not hold, named. Gaps beside it change nothing.
+
+  It proves **structural integrity**: the chain is internally consistent and no leaf,
+  ordering, block, or anchored config was altered without detection. It does not prove who
+  wrote it: whoever can rewrite every row can recompute every keyless hash.
+- **The domain.** A slot and a block number are integers from 1 to 2^53 − 1, the largest
+  integer every JSON reader holds exactly. A leaf in a slot outside the domain, and a block
+  header with a number, a slot or a range outside it, are discrepancies, and a verifier MUST
+  NOT use such a value as a bound of what it reads.
 - **Level 2 — ATTRIBUTION (seed-required).** Verify HMAC event signatures and the Ed25519
-  report (§8). Only possible for a party holding the deployment seed (or the seed-derived
-  material). A keyless verifier MUST report this level as **skipped**, never as passed, and
-  MUST NOT claim `intact` on the strength of Level 1 alone where signed leaves are present.
+  report (§8), and what signed records explain (below). Only possible for a party holding
+  the deployment seed (or the seed-derived material). A keyless verifier MUST report this
+  level as **skipped**, never as passed, and MUST NOT claim `intact` on the strength of
+  Level 1 alone where signed leaves are present. Level 2 concludes **PASSED** (every check of
+  both levels holds, and every slot holds a leaf or is threaded), **NOT INTACT** (nothing
+  contradicts itself, and slots remain that records explain as dropped, that only an
+  attestation accounts for, or that sit in a sealed block, below) or **FAILED**.
 
-**Gaps, and what attribution does to them.** A `chain_version` that no leaf of any kind
-holds is a **gap**. It is *attributed* when a signed chain-gap event (§8) names it, either in
-`insert_failed_non_buffered` with its `stamp_hash` or with a reason (§9.3); *ambiguous* when two
-or more reason claims name it (§9.3); *attested* when no chain-gap event names it and a signed
-`chain.gap_attested` event (§9.3) covers it; otherwise it is *unexplained*. Attribution and
-attestation are Level 2 material, because what the event says is only trustworthy if its
-signature verifies:
+**Gaps, and what explains them.** A `chain_version` that no leaf of any kind holds is a
+**gap**. Signed records explain gaps (§9.3): a slot is **threaded** when the record of a lost
+leaf that recorded nothing that happened names it, and **dropped** when the record of a drop,
+or of a lost leaf that recorded something, names it. It is **attested** when no record
+explains it and a signed `chain.gap_attested` covers it, and **unexplained** otherwise. A
+threaded or dropped slot is **attributed**: explained by a record. Records that disagree
+explain nothing (§9.3). Explanation and attestation are Level 2
+material, because what a record says is only trustworthy if its signature verifies:
 
-- At **Level 1** a verifier has no verified `stamp_hash`. It MUST report the slot as a gap
-  and MUST NOT thread linkage through it, whatever the event payload appears to say.
-- At **Level 2** a verifier MAY thread linkage through a slot `insert_failed_non_buffered`
-  attributes, by taking its orphaned `stamp_hash` as the predecessor hash for the next leaf.
-  A slot attributed with a reason stays a gap for linkage (§9.3). Whichever the kind, where
-  the seed was reconstructible from the bundle itself (Free — §8), it MUST label the result
-  **attributed, origin not authenticated**, never *verified*.
+- At **Level 1** a verifier has no verified record. It MUST report the slot as a gap and MUST
+  NOT thread linkage through it, whatever a payload appears to say. It MAY read the claims of
+  §9.3 without their signatures, each from a carrier above the slot it names, to say where to
+  look: of a slot no leaf holds, the leaf before
+  that is not what a record's `prev_hash` says, and the leaf after that does not recompute
+  from its `stamp_hash`, are **located**; records that disagree locate nothing. This reading
+  passes and fails nothing.
+- At **Level 2** each record binds both neighbours of its slot (§9.3). A **threaded** slot is
+  not a gap: linkage goes through it. A **dropped** slot is explained and is a gap all the
+  same: the lost leaf recorded something that happened, so the chain is not intact. Where
+  the seed was reconstructible from the bundle itself (Free — §8), a verifier MUST label what
+  records explain **origin not authenticated**, never *verified*.
 - An **attested** slot is accounted for by the operator's word, not explained. A verifier MUST
-  NOT report it as intact or as attributed, MUST NOT thread linkage through it, and reports the
+  NOT report it as intact or as threaded, MUST NOT thread linkage through it, and reports the
   leaf after the run as it reports the leaf after any gap, re-anchored and not verified; at
-  Level 2 it also holds that leaf to the attestation (§9.3). Where the seed was reconstructible,
-  it labels the slot **attested, origin not authenticated**. A slot a leaf holds is not a gap,
-  whatever an attestation claims.
-- **Sealing is unaffected at both levels.** A block whose range contains a slot with no
-  persisted leaf is not intact. Where the slot's leaf was sealed into the block before its
-  row was lost, the Merkle root does not recompute and MUST be reported as a mismatch: the
-  orphaned leaf's preimage is held by no row, so its contribution to the root is
-  unreconstructible — a boundary of the format, not a defect a future verifier can close.
-  Where the slot was held by nothing when the block was sealed — admitted at boot replay as
-  a slot whose row never landed, or attested lost — it never entered the root, the root
-  recomputes, and the block is reported for the missing slot instead. Attribution and
-  attestation explain or account for a gap; neither restores a root.
+  Level 2 it also holds that leaf, and the slot before the run, to the attestation (§9.3).
+  Where the seed was reconstructible, it labels the slot **attested, origin not
+  authenticated**. A slot a leaf holds is not a gap, whatever an attestation claims.
+- An **unexplained** slot is a discrepancy at Level 2.
+
+**Sealing.** A sealed block whose range holds a slot no leaf holds is not intact at either
+level. Whether the lost leaf entered the root, the evidence does not say: a leaf sealed
+before its row was lost entered it, and a slot held by nothing when the block was sealed did
+not. So a verifier MUST NOT report the root of such a block as a mismatch, nor as verified:
+it is **not judged**. At Level 1 the block is named, and the level concludes GAPS unless a
+check fails. At Level 2 it is **NOT INTACT** whatever signed record explains the slot, since
+no record restores a root, and the verdict names those blocks: a signed record or a declared
+loss accounts for each. A root that
+does not recompute from leaves that hold every slot of its range is a mismatch at both
+levels.
 
 A conformant verifier states which level it achieved and never conflates the two.
 
@@ -907,12 +1103,16 @@ A conformant verifier states which level it achieved and never conflates the two
   collapses them computes different hashes for leaves and manifests alike. §2.3 is the
   vector that detects it; an implementation that cannot reproduce §2.3 is not conformant,
   whatever else it passes.
+- A conformant verifier MUST convert each number token to the double nearest it, correctly
+  rounded (§2.1). A reader that is not correctly rounded agrees with the producer only on
+  the tokens it happens to read right; §2.1 names one that misreads about one full-precision
+  decimal in ten.
 - A conformant verifier MUST: recompute all Level-1 constructions exactly as specified;
-  reject on any linkage, leaf, Merkle, block-count, tombstone, or manifest mismatch; and
-  report Level 2 as skipped when the seed is absent. The single exception is the Level 2
-  re-anchor through a gap `insert_failed_non_buffered` attributes (§10), which is not a
-  linkage mismatch; it is not an exception to the Merkle rule, which holds at both levels
-  without carve-out.
+  report a discrepancy on any leaf, Merkle, block-count, block-link, tombstone, or manifest
+  mismatch; report a gap as a gap, never as passing nor, at Level 1, as a
+  discrepancy (§10); and report Level 2 as skipped when the seed is absent. Threading a slot
+  at Level 2 is not a linkage mismatch, and the root of a sealed block with a slot no leaf
+  holds is not judged at either level (§10).
 - This spec is versioned independently of the product. Breaking changes bump the affected
   domain separators and this document's version.
 

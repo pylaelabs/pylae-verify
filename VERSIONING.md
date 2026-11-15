@@ -4,7 +4,7 @@ Three things carry a version, and they move independently.
 
 | What | Where it is written | Current |
 |---|---|---|
-| The evidence format specification | header of [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) | 0.1 (draft) |
+| The evidence format specification | header of [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) | 0.2 (draft) |
 | Each cryptographic construction | its domain separator, spec §3 (`pylae:chain_hash:v4`, `pylae:genesis:v2`, …) | per construction |
 | This tool | `Cargo.toml`, printed by `pylae-verify --version` | 0.2.0 |
 
@@ -31,10 +31,13 @@ What this build does with input it was not written for:
 | A `block_number` two rows of `blocks.jsonl` hold | a discrepancy, named as such | spec §9 |
 | A slot, a block number or a block range outside 1 to 2^53 − 1 | a discrepancy, and never read as a bound | `src/verify.rs` (`DOMAIN_MAX`) |
 | An event row with a slot and a `null` `event_uid` or `chain_hash` | a leaf that does not recompute, not an unreadable bundle | spec §9 |
-| A `proxy.chain_gap` claim with no `prev_hash` (written before spec 0.2) | read; a note says the leaf before its slot is not held to it | spec §9.3, §10 |
+| A `proxy.chain_gap` claim with no `prev_hash` (written before product version 0.2.2) | read; a note says the leaf before its slot is not held to it | spec §9.3, §10 |
+| A `proxy.chain_gap` claim of a slot at or above its own leaf's | not read | spec §9.3 |
+| An action row with a null `chain_version` (its only leaf is its response, spec 0.2) | its response leaf is read, and no action leaf | spec §9 |
+| A sealed block with a slot of its range no leaf holds | a gap, the block named and its root not judged; exit 3 when nothing else is wrong | spec §10 |
 | An erased row still carrying a column the exporting version did not yet clear | a note, not a failure | spec §6 |
 
-The last row is a limit of the current format: this verifier cannot tell a leaf built with a
+The row on a domain separator is a limit of the current format: this verifier cannot tell a leaf built with a
 newer construction from a tampered one. Both fail.
 
 ## The policy
@@ -58,8 +61,9 @@ newer construction from a tampered one. Both fail.
 **Tool.** Semantic versioning over these interfaces:
 
 - the exit codes: `0` structural verification passed, `1` a discrepancy was found, `2`
-  usage error or unreadable bundle, `3` no discrepancy and gaps — slots no leaf holds —
-  leaving linkage unproven (spec §10). `3` arrived in 0.2.0: a bundle whose only problem
+  usage error or unreadable bundle, `3` no discrepancy, and slots no leaf holds remain —
+  gaps that leave linkage unproven across them, or a sealed block whose root is then not
+  judged (spec §10). `3` arrived in 0.2.0: a bundle whose only problem
   is gaps exited `1` before it;
 - the spec versions it implements.
 

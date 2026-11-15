@@ -347,7 +347,7 @@ fn two_claims_stating_a_slot_two_ways_locate_nothing() {
 }
 
 /// **Promise:** a claim that states no `prev_hash`, as producers wrote them
-/// before spec 0.2, is annotated and not rejected: the leaf after its slot
+/// before product version 0.2.2, is annotated and not rejected: the leaf after its slot
 /// is still held to its stamp, and the leaf before is held to nothing.
 ///
 /// **Kill mutations:** reject such a claim; leave it unannotated.
@@ -505,15 +505,18 @@ fn a_range_as_wide_as_the_domain_costs_what_its_rows_do() {
     let (done, wait) = mpsc::channel();
     std::thread::spawn(move || {
         let r = verify::verify(&Bundle::load(&dir).expect("the bundle loads"));
-        let _ = done.send(r.block_problems);
+        let _ = done.send(r.block_notes);
     });
-    let problems = wait
+    let notes = wait
         .recv_timeout(Duration::from_secs(30))
         .expect("a header's range is read by its rows, not slot by slot");
+    // Spec §10: the block is a gap, named with its empty run, and its root
+    // not judged.
     assert_eq!(
-        problems,
+        notes,
         [format!(
-            "block 1: slot(s) 3–{DOMAIN_MAX} in its range hold no leaf"
+            "block 1: slot(s) 3–{DOMAIN_MAX} in its range hold no leaf: the block is not \
+             intact, and its root is not judged (spec §10)"
         )]
     );
 }

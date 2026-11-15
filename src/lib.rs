@@ -11,4 +11,4 @@ pub mod verify;
 
 /// The version of `docs/EVIDENCE-FORMAT.md` this build implements. A test
 /// reads the vendored document's header, so the two cannot drift silently.
-pub const SPEC_VERSION: &str = "0.1";
+pub const SPEC_VERSION: &str = "0.2";

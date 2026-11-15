@@ -49,6 +49,10 @@ pub struct Report {
     pub block_problems: Vec<String>,
     /// Report-only lines about the blocks, such as a file out of order.
     pub block_notes: Vec<String>,
+    /// Sealed blocks with a slot of their range no leaf holds: not intact,
+    /// and their roots not judged, since whether the lost leaf entered the
+    /// root the evidence does not say. Gaps at Level 1 (spec §10).
+    pub blocks_short_of_a_leaf: Vec<i64>,
     pub tombstone_count: usize,
     pub tombstone_problems: Vec<String>,
     /// Report-only lines about erased rows, such as a column an older
@@ -122,7 +126,7 @@ impl Report {
     pub fn outcome(&self) -> Outcome {
         if self.discrepancies() > 0 {
             Outcome::Failed
-        } else if !self.linkage_gaps.is_empty() {
+        } else if !self.linkage_gaps.is_empty() || !self.blocks_short_of_a_leaf.is_empty() {
             Outcome::Gaps
         } else if !self.leaves_not_recomputed.is_empty() {
             // A leaf nothing explains leaving unchecked: not a gap's.
@@ -144,7 +148,7 @@ enum Leaf<'b> {
 impl<'b> Leaf<'b> {
     fn stored_hash(&self) -> Option<&'b str> {
         match self {
-            Leaf::Action(a) => Some(&a.chain_hash),
+            Leaf::Action(a) => a.chain_hash.as_deref(),
             Leaf::Erasure(e) => Some(&e.chain_hash),
             Leaf::Event(e) => e.chain_hash.as_deref(),
             Leaf::Response(a) => a.response_chain_hash.as_deref(),
@@ -232,14 +236,26 @@ pub fn verify(b: &Bundle) -> Report {
                 a.id
             ));
         }
-        place(
-            &mut index,
-            &mut doubled,
-            &mut r,
-            a.chain_version,
-            Leaf::Action(a),
-            "duplicate leaf",
-        );
+        // A row with neither slot holds no leaf at all, which no producer
+        // writes (spec §9): reported, never passed over.
+        if a.chain_version.is_none() && a.response_chain_version.is_none() {
+            r.leaf_mismatches.push(format!(
+                "action {}: holds no leaf, neither its own slot nor a response's (spec §9)",
+                a.id
+            ));
+        }
+        // A row without its slot holds no action leaf: its only leaf is its
+        // response, placed below (spec §9).
+        if let Some(cv) = a.chain_version {
+            place(
+                &mut index,
+                &mut doubled,
+                &mut r,
+                cv,
+                Leaf::Action(a),
+                "duplicate leaf",
+            );
+        }
         if let Some(rcv) = a.response_chain_version {
             place(
                 &mut index,
@@ -603,31 +619,35 @@ pub fn verify(b: &Bundle) -> Report {
                 .filter_map(|cv| stored_by_cv.get(cv).copied())
                 .collect();
             // Spec §10, Sealing: a slot in the block's range that no leaf holds
-            // makes the block not intact, whether or not the root recomputes.
-            // Where the lost leaf was sealed the root below also mismatches;
-            // where the slot was empty at sealing time the root recomputes, and
-            // this line is the only thing that reports the block.
+            // makes the block not intact, and its root is not judged. A leaf
+            // sealed before its row was lost entered the root, and a slot held
+            // by nothing at sealing did not; the evidence does not say which,
+            // so a root that does not recompute is no mismatch here. At Level 1
+            // the block is a gap, named.
             let empty = runs_without_leaf(&held, first, last);
-            if !empty.is_empty() {
-                r.block_problems.push(format!(
-                    "block {}: slot(s) {} in its range hold no leaf",
+            if empty.is_empty() {
+                match u64::try_from(bl.actions_count)
+                    .ok()
+                    .and_then(|count| block_root(&leaves, count))
+                {
+                    Some(root) if root == bl.merkle_root => {}
+                    Some(_) => r.block_problems.push(format!(
+                        "block {}: Merkle/block root mismatch",
+                        bl.block_number
+                    )),
+                    None => r.block_problems.push(format!(
+                        "block {}: empty or zero-count leaf set",
+                        bl.block_number
+                    )),
+                }
+            } else {
+                r.blocks_short_of_a_leaf.push(bl.block_number);
+                r.block_notes.push(format!(
+                    "block {}: slot(s) {} in its range hold no leaf: the block is not intact, \
+                     and its root is not judged (spec §10)",
                     bl.block_number,
                     format_runs(&empty)
                 ));
-            }
-            match u64::try_from(bl.actions_count)
-                .ok()
-                .and_then(|count| block_root(&leaves, count))
-            {
-                Some(root) if root == bl.merkle_root => {}
-                Some(_) => r.block_problems.push(format!(
-                    "block {}: Merkle/block root mismatch",
-                    bl.block_number
-                )),
-                None => r.block_problems.push(format!(
-                    "block {}: empty or zero-count leaf set",
-                    bl.block_number
-                )),
             }
             // Spec §7: a last slot two leaves hold has no one leaf to hold
             // the header to; the collision is reported as such, once.
@@ -738,7 +758,7 @@ pub fn verify(b: &Bundle) -> Report {
 /// The columns an erasure clears (spec §6), each with the first producer
 /// version whose erasure clears it. A row an older producer erased can still
 /// carry one: earlier releases cleared five, 0.2.1 the three after them, and
-/// 0.2.2 the stored response's digest, which no preimage consumes.
+/// 0.2.5 the stored response's digest, which no preimage consumes.
 const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
     ("request_params", [0, 0, 0]),
     ("response_summary", [0, 0, 0]),
@@ -748,7 +768,7 @@ const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
     ("resource_uri", [0, 2, 1]),
     ("prompt_name", [0, 2, 1]),
     ("security_flags", [0, 2, 1]),
-    ("response_hash", [0, 2, 2]),
+    ("response_hash", [0, 2, 5]),
 ];
 
 /// The value an erased row still carries in `column`, if any.
@@ -848,7 +868,9 @@ fn level_one_witnesses(
                 ) else {
                     continue;
                 };
-                if !in_domain(slot) {
+                // A record explains only what came before it: a slot at or
+                // above its carrier's is no claim of it (spec §9.3).
+                if !in_domain(slot) || slot >= e.chain_version {
                     continue;
                 }
                 let prev = match drop.get("prev_hash") {
@@ -905,7 +927,7 @@ fn level_one_witnesses(
     if without_prev > 0 {
         r.claim_notes.push(format!(
             "{without_prev} claim(s) of a slot state no prev_hash, as producers wrote them \
-             before spec 0.2: the leaf before their slot is not held to them"
+             before product version 0.2.2: the leaf before their slot is not held to them"
         ));
     }
     witnesses
@@ -1071,7 +1093,9 @@ fn recompute_leaf(
             let params_hash = resolve_params_hash(a, era_by_target, r);
             ActionLeaf {
                 prev_hash: prev,
-                chain_version: a.chain_version,
+                // An action leaf is placed only at its own slot, so the row
+                // has one.
+                chain_version: a.chain_version.unwrap_or_default(),
                 agent_id: &a.agent_id,
                 method: &a.method,
                 tool_name: a.tool_name.as_deref(),

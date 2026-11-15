@@ -17,7 +17,7 @@ cargo build --release
 ```
 
 ```
-pylae-verify 0.2.0 — structural verification (evidence format spec 0.1)
+pylae-verify 0.2.0 — structural verification (evidence format spec 0.2)
 bundle: tests/fixtures/demo-bundle
 exported by Pylae 0.2.1
 leaves: 65 (actions 50, erasures 13, events 2) · blocks: 2 · snapshots: 0 · config artifacts: 4
@@ -93,9 +93,9 @@ can run it (spec §10).
 |---|---|---|
 | **Bundle manifest** (§9.1) | every file matches the SHA-256 and size in `MANIFEST.json`, every file the export always writes is listed, and a `snapshots.jsonl` on disk is listed | anything, if the editor also rewrote the manifest. The manifest is not signed. |
 | **Genesis** (§4) | the chain starts at the genesis hash of the deployment fingerprint in `identity.json` | that `identity.json` names the deployment you think it does |
-| **Chain linkage** (§5, §10) | each leaf's predecessor is the leaf before it, back to genesis. A slot no leaf holds is reported as a **gap**: not threaded, and not a discrepancy, because only Level 2 can tell whether a signed record explains it. A `proxy.chain_gap` leaf that recomputes may claim such a slot; its claim, read without its signature, locates a leaf beside the slot that is not what the claim says, and a claim with no `prev_hash`, as producers wrote them before spec 0.2, is noted (§10, the MAY) | that the whole chain was not rebuilt from scratch. Every hash here is keyless, so anyone who can rewrite the rows can recompute all of them. A claim proves nothing at this level: the slot stays a gap. |
-| **Leaf recomputation** (§5) | every action, erasure, event and response leaf re-hashes from its row; a leaf with no predecessor to recompute against is named as not recomputed, never counted as passing | the truth of what a row records, or anything its leaf does not fold. A leaf commits the fields spec §5 lists, not the row as written: an action row's operational columns, such as `session_id` or `model_id`, verify clean after an edit under a rewritten manifest. |
-| **Merkle blocks** (§7) | each sealed block's root recomputes from its leaves and is bound to `actions_count`; blocks link to each other; a slot in a block's range that holds no leaf is reported, even when the root recomputes (§10); a block number two rows hold fails, and a `blocks.jsonl` out of ascending order is a note; a header holding a number or a slot outside 1 to 2^53 − 1, or a range that ends before it starts, is reported and never read as a bound. A block's leaves are read by the rows its range holds, so a forged range costs what the bundle does | that the blocks match any copy you received earlier. This tool does not compare against one. |
+| **Chain linkage** (§5, §10) | each leaf's predecessor is the leaf before it, back to genesis. A slot no leaf holds is reported as a **gap**: not threaded, and not a discrepancy, because only Level 2 can tell whether a signed record explains it. A `proxy.chain_gap` leaf that recomputes may claim such a slot; its claim, read without its signature, locates a leaf beside the slot that is not what the claim says, and a claim with no `prev_hash`, as producers before product version 0.2.2 wrote them, is noted. A claim is read only from a leaf above the slot it names (§9.3, §10, the MAY) | that the whole chain was not rebuilt from scratch. Every hash here is keyless, so anyone who can rewrite the rows can recompute all of them. A claim proves nothing at this level: the slot stays a gap. |
+| **Leaf recomputation** (§5) | every action, erasure, event and response leaf re-hashes from its row, and an action row with no slot of its own carries only its response leaf (§9); a leaf with no predecessor to recompute against is named as not recomputed, never counted as passing | the truth of what a row records, or anything its leaf does not fold. A leaf commits the fields spec §5 lists, not the row as written: an action row's operational columns, such as `session_id` or `model_id`, verify clean after an edit under a rewritten manifest. |
+| **Merkle blocks** (§7) | each sealed block's root recomputes from its leaves and is bound to `actions_count`; blocks link to each other; a sealed block with a slot of its range that no leaf holds is a gap, named: not intact, and its root not judged, since whether the lost leaf entered it the evidence does not say (§10); a block number two rows hold fails, and a `blocks.jsonl` out of ascending order is a note; a header holding a number or a slot outside 1 to 2^53 − 1, or a range that ends before it starts, is reported and never read as a bound. A block's leaves are read by the rows its range holds, so a forged range costs what the bundle does | that the blocks match any copy you received earlier. This tool does not compare against one. |
 | **Tombstones** (§6) | each GDPR erasure's `tombstone_hash` recomputes and matches the `redacted_marker_hash` on the action it erased; an erased action without that marker is reported; an erased row that still carries a column the erasure clears is a partial erasure, reported as a note when the Pylae version that exported the bundle predates clearing that column | the erased content. It is gone by design, and only its hash commitment remains. The check runs from each erasure to its action, not the other way round. |
 | **Forensic snapshots** (§2.2, §9) | each `snapshot_hash` recomputes from the six inputs the bundle ships | that the inputs were right when they were captured. The action leaf commits to the snapshot's *hash*, so an edited input is invisible to the leaf check. The test `editing_a_snapshot_input_is_caught_only_by_the_snapshot_recompute` shows that this check catches it. |
 | **Config anchors** (§9.2) | every archived config (effective rules, CVE feed, rule manifest as payload or JWS) re-hashes to its own address, and the anchors come from a `compliance.config_active` leaf in the chain (its signature is Level 2 material and is not checked here), so a dropped archive row is reported | completeness. An anchored hash with no row is reported as a note, not a failure (spec §9.2). Tool pins are not exported, so their anchors cannot be checked at all. |
@@ -155,14 +155,14 @@ pylae-verify ./evidence           # anywhere
 | `0` | structural verification passed |
 | `1` | a discrepancy was found; the report names it |
 | `2` | usage error, or the bundle could not be read |
-| `3` | no discrepancy, and gaps — slots no leaf holds — leave linkage unproven across them: neither passed nor failed (spec §10) |
+| `3` | no discrepancy, and slots no leaf holds remain — gaps that leave linkage unproven across them, or a sealed block whose root is then not judged: neither passed nor failed (spec §10) |
 
 Scripts should read the exit code. The report text is not a stable interface.
 
 ## Specification and versioning
 
 [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) is the contract. It is currently
-**version 0.1, draft**. `pylae-verify --version` prints the spec version this build
+**version 0.2, draft**. `pylae-verify --version` prints the spec version this build
 implements. [`tests/spec.rs`](./tests/spec.rs) fails if that version differs from the
 document's header, and it recomputes the §2.3 conformance vector from the document text.
 Spec §11 states that an implementation which cannot reproduce §2.3 is not conformant.
@@ -175,18 +175,22 @@ The spec is meant for anyone who wants to write another verifier. This one depen
 
 ## Test fixtures
 
-Both bundles under `tests/fixtures/` are written by the producer's own export path, from deployments its test generators build, and are regenerated from the producer's tree:
+Both bundles under `tests/fixtures/` are written by the producer's own export path, from deployments its test generators build.
+
+`demo-bundle` is frozen: it is the bundle Pylae 0.2.1 exported, kept as the evidence an older
+producer left, which every later release of this tool must still read. It covers breadth: 50
+action leaves, 13 erasures, a signed event leaf and sealed blocks. `conformance-bundle` is
+regenerated from the producer's tree:
 
 ```bash
 # in the Pylae core repo
-PYLAE_FIXTURE_OUT=<empty-dir> cargo test --bin pylae emit_demo_fixture        -- --ignored
 PYLAE_FIXTURE_OUT=<empty-dir> cargo test --bin pylae emit_conformance_fixture -- --ignored
 ```
 
-`demo-bundle` covers breadth: 50 action leaves, 13 erasures, a signed event leaf and sealed
-blocks. `conformance-bundle` covers the shapes a demo run never produces: a truncated request
-payload, a captured response leaf, a forensic snapshot with its inputs, and all four
-content-addressed referents. Each generator asserts the shapes it exists to provide, so a
+It covers the shapes a demo run never produces: a truncated request payload, a captured
+response leaf, a forensic snapshot with its inputs, all four content-addressed referents, a
+signed leaf of each type spec 0.2 adds to the signed list, and an action row whose only leaf
+is its response. Each generator asserts the shapes it exists to provide, so a
 fixture that stops carrying one fails when it is generated instead of silently making a
 test vacuous.
 
