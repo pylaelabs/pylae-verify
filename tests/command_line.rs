@@ -188,9 +188,12 @@ fn an_argument_that_is_not_unicode_does_not_crash_the_verifier() {
     assert_eq!(ran.code, 2, "{}{}", ran.stdout, ran.stderr);
 }
 
-/// **Guarantee, on Unix:** a real bundle folder whose name is not UTF-8 is
-/// verified: a copy of the demo under such a name gives exit 0.
-#[cfg(unix)]
+/// **Guarantee, on Linux:** a real bundle folder whose name is not UTF-8 is
+/// verified: a copy of the demo under such a name gives exit 0. Linux file
+/// systems take any byte in a name but `/` and NUL, so such a folder can be
+/// made there; the APFS of macOS refuses a name that is not UTF-8, so on
+/// macOS there is no such folder to verify.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_bundle_folder_whose_name_is_not_unicode_is_verified() {
     use std::os::unix::ffi::OsStringExt;
