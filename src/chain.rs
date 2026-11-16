@@ -1,9 +1,9 @@
 //! Chain constructions — Pylae Evidence Format Specification §3–§7.
 //!
 //! Clean-room implementation of the leaf preimages, genesis, tombstone, and
-//! Merkle constructions, byte-for-byte per the spec. Every function here has
-//! been cross-checked against real `pylae chain export` output: 50 action,
-//! 13 erasure, and 19 event leaves recompute to the exact stored `chain_hash`.
+//! Merkle constructions, byte-for-byte per the spec. Every function here is
+//! held to real `pylae chain export` output: the bundles under
+//! `tests/fixtures/` recompute to the exact stored `chain_hash`.
 //!
 //! No Pylae product code is used; only `sha2` via [`crate::canonical`].
 #![allow(dead_code)]

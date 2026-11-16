@@ -115,11 +115,27 @@ impl Written {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the bundle directory");
+        // The sealed frontier as the producer records it: the highest last
+        // slot of a block whose header is in the domain, 0 with none.
+        let frontier = blocks
+            .iter()
+            .filter(|b| {
+                let (n, first, last) = (
+                    b["block_number"].as_i64(),
+                    b["first_chain_version"].as_i64(),
+                    b["last_chain_version"].as_i64(),
+                );
+                matches!((n, first, last), (Some(n), Some(f), Some(l))
+                    if (1..=DOMAIN_MAX).contains(&n) && f >= 1 && l <= DOMAIN_MAX && f <= l)
+            })
+            .filter_map(|b| b["last_chain_version"].as_i64())
+            .max()
+            .unwrap_or(0);
         let blocks: String = blocks.iter().map(|b| format!("{b}\n")).collect();
         let identity = json!({
             "stored_seed_fingerprint": FINGERPRINT,
             "instance_id": null,
-            "last_sealed_version": 0,
+            "last_sealed_version": frontier,
             "tool_version": "0.2.2",
         })
         .to_string();
@@ -187,7 +203,7 @@ fn with_a_gap_at_three() -> Chain {
     chain
 }
 
-// ── D1: a gap is neither passed nor failed ─────────────────────────────────
+// ── a gap is neither passed nor failed ─────────────────────────────────────
 
 /// **Promise:** a bundle whose only problem is a slot no leaf holds reads
 /// as GAPS — exit 3 — never as OK and never as FAILED or not intact: at

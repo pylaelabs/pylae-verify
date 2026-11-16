@@ -936,6 +936,15 @@ fn an_erased_row_that_still_carries_a_cleared_column_is_a_partial_erasure() {
         let id = id.expect("premise: the demo bundle erased an action");
         std::fs::write(&path, &tampered).expect("write actions.jsonl");
         refix_manifest(dir.path(), "actions.jsonl", &tampered);
+        // The exporter's version, as both of its records name it.
+        let identity_path = dir.path().join("identity.json");
+        let mut identity: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&identity_path).expect("read"))
+                .expect("parse");
+        identity["tool_version"] = exporter.into();
+        let identity = identity.to_string();
+        std::fs::write(&identity_path, &identity).expect("write identity.json");
+        refix_manifest(dir.path(), "identity.json", identity.as_bytes());
         let manifest = dir.path().join("MANIFEST.json");
         let mut m: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&manifest).expect("read"))
@@ -1352,4 +1361,25 @@ fn reseal_block(dir: &Path, number: i64, new_last: Option<i64>) {
     });
     std::fs::write(&path, &resealed).expect("write blocks.jsonl");
     refix_manifest(dir, "blocks.jsonl", &resealed);
+
+    // A producer that seals a block records the frontier it reaches in
+    // identity.json: the highest last slot of the blocks it holds.
+    let frontier = String::from_utf8(resealed)
+        .expect("utf-8 blocks")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).expect("a block")["last_chain_version"]
+                .as_i64()
+        })
+        .max()
+        .unwrap_or(0);
+    let identity_path = dir.join("identity.json");
+    let mut identity: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&identity_path).expect("read identity"))
+            .expect("parse identity");
+    identity["last_sealed_version"] = frontier.into();
+    let identity = identity.to_string();
+    std::fs::write(&identity_path, &identity).expect("write identity.json");
+    refix_manifest(dir, "identity.json", identity.as_bytes());
 }

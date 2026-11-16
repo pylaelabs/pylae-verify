@@ -2,12 +2,14 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 permissions:
   contents: read
 
+# Every action is pinned to a commit, with the tag or branch it was resolved
+# from beside it: a tag or a branch can be moved, a commit cannot.
 jobs:
   test:
     strategy:
@@ -17,10 +19,29 @@ jobs:
     # A regression that hangs the verifier must not hold a runner for six hours.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # The minimum Rust that Cargo.toml declares (`rust-version`), tested on the
+  # two families whose filesystem reads differ.
+  msrv:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.89"
+      # The toolchain that runs is the one asked for.
+      - shell: bash
+        run: rustc --version | grep -F 'rustc 1.89.'
       - run: cargo test --locked

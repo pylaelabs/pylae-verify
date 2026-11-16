@@ -539,16 +539,77 @@ fn a_bundle_file_that_is_a_file_symlink_is_unreadable() {
     );
 }
 
+/// **Guarantee, on Unix:** an entry naming a path outside the folder is
+/// never opened, and a FIFO is the witness: opening one with no writer
+/// waits forever, so an entry `../fifo`, or the FIFO's absolute path, that
+/// were opened would pass the deadline. Each gives exit 1 within it.
+#[cfg(unix)]
+#[test]
+fn an_entry_naming_a_fifo_beside_the_bundle_is_never_opened() {
+    let s = Scratch::new("fifo-entry");
+    let fifo = s.path().join("fifo");
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run mkfifo");
+    assert!(
+        made.status.success(),
+        "premise: the FIFO was made: {made:?}"
+    );
+    let absolute = fifo.to_str().expect("a UTF-8 path").to_string();
+    let mut wrong = Vec::new();
+    for (i, name) in ["../fifo", absolute.as_str()].into_iter().enumerate() {
+        let bundle = s.copy_of(CONFORMANCE, &format!("bundle-{i}"));
+        add_entry(&bundle, name, b"");
+        let ran = run(&bundle, &format!("fifo-entry-{i}"));
+        if ran.code != 1 {
+            wrong.push(format!("{name:?}: exit {}", ran.code));
+        }
+    }
+    assert!(wrong.is_empty(), "entries naming a FIFO: {wrong:?}");
+}
+
+/// **Guarantee, on Unix:** a bundle file that is a regular file and cannot
+/// be read leaves the bundle unreadable: `actions.jsonl` with no permission
+/// to read it gives exit 2. Skipped, with a line saying so, where the file
+/// stays readable (a process running as root).
+#[cfg(unix)]
+#[test]
+fn a_bundle_file_that_cannot_be_read_leaves_the_bundle_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("unreadable");
+    let bundle = s.copy_of(CONFORMANCE, "bundle");
+    let file = bundle.join("actions.jsonl");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+        .expect("take every permission");
+    if std::fs::read(&file).is_ok() {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).ok();
+        eprintln!("SKIPPED: this process reads a file with no permission (root)");
+        return;
+    }
+    let ran = run(&bundle, "unreadable");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).ok();
+    assert_eq!(
+        ran.code, 2,
+        "a file that cannot be read is unreadable\n{}",
+        ran.report
+    );
+}
+
 // ── Guards: an honest bundle still reads ───────────────────────────────────
 
 /// **Control:** a copy made of hard links still verifies — a
 /// hard link is the file itself, as `cp -al` and `rsync --link-dest` make.
+/// The links are made inside one temporary folder, from a copy there, so
+/// the fixture and the temporary folder may be on different volumes.
 #[test]
 fn a_copy_of_hard_links_still_verifies() {
     let s = Scratch::new("hardlinks");
+    let original = s.copy_of(CONFORMANCE, "original");
     let bundle = s.path().join("bundle");
     std::fs::create_dir_all(&bundle).expect("the copy");
-    for e in std::fs::read_dir(CONFORMANCE).expect("read the fixture") {
+    for e in std::fs::read_dir(&original).expect("read the copy") {
         let e = e.expect("an entry");
         std::fs::hard_link(e.path(), bundle.join(e.file_name())).expect("a hard link");
     }

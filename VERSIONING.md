@@ -31,6 +31,7 @@ What this build does with input it was not written for:
 | A `block_number` two rows of `blocks.jsonl` hold | a discrepancy, named as such | spec §9 |
 | A `MANIFEST.json` entry naming anything but one of the files spec §9 lists, or naming `MANIFEST.json` itself | a discrepancy; nothing is opened for it | spec §9.1 |
 | The bundle folder, or a file spec §9 lists, that is a link or not a regular file | rejected: unreadable, exit 2 | spec §9.1 |
+| An `identity.json` whose `last_sealed_version` is not the highest block's, or is absent, or whose `tool_version` is not the manifest's | a discrepancy | spec §9 |
 | A slot, a block number or a block range outside 1 to 2^53 − 1 | a discrepancy, and never read as a bound | `src/verify.rs` (`DOMAIN_MAX`) |
 | An event row with a slot and a `null` `event_uid` or `chain_hash` | a leaf that does not recompute, not an unreadable bundle | spec §9 |
 | A `proxy.chain_gap` claim with no `prev_hash` (written before product version 0.2.2) | read; a note says the leaf before its slot is not held to it | spec §9.3, §10 |
@@ -63,11 +64,12 @@ newer construction from a tampered one. Both fail.
 
 **Tool.** Semantic versioning over these interfaces:
 
-- the exit codes: `0` structural verification passed, `1` a discrepancy was found, `2`
-  usage error or unreadable bundle, `3` no discrepancy, and slots no leaf holds remain —
-  gaps that leave linkage unproven across them, or a sealed block whose root is then not
-  judged (spec §10). `3` arrived in 0.2.0: a bundle whose only problem
-  is gaps exited `1` before it;
+- the exit codes: `0` structural verification passed (and `--help` or `--version` asked
+  for), `1` a discrepancy was found, `2` usage error or unreadable bundle, `3` no
+  discrepancy, and slots no leaf holds remain — gaps that leave linkage unproven across
+  them, or a sealed block whose root is then not judged (spec §10). In 0.2.0, `3`
+  arrived (a bundle whose only problem is gaps exited `1` before it), `--help` and `-h`
+  moved from `2` to `0`, and a second argument, ignored before, became a usage error;
 - the spec versions it implements.
 
 The human-readable report text is **not** a stable interface; scripts should read the exit

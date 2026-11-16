@@ -33,8 +33,12 @@ pub struct ManifestEntry {
 pub struct Identity {
     pub stored_seed_fingerprint: Option<String>,
     pub instance_id: Option<String>,
+    /// The sealed frontier the producer recorded: the highest
+    /// `last_chain_version` of a block whose header is in the domain, 0 with
+    /// none (spec §9). `None` when the field is absent, which no producer
+    /// writes.
     #[serde(default)]
-    pub last_sealed_version: i64,
+    pub last_sealed_version: Option<i64>,
     #[serde(default)]
     pub tool_version: String,
 }
@@ -214,27 +218,34 @@ pub struct Bundle {
     covered: Vec<(&'static str, Option<(String, u64)>)>,
 }
 
-/// One file of the bundle, by a name spec §9 lists, read only if it is a
-/// regular file of the folder (spec §9.1): `None` when absent. A link of any
-/// kind, a folder, a device or a FIFO is refused unopened, and so is any
-/// file that cannot be read: the bundle is then unreadable.
-///
-/// The type is read without following a link (`symlink_metadata`). On
-/// Windows a junction or a symbolic link is a link, and a cloud placeholder
-/// or a compressed file is a regular file, as std reads them.
-fn read_bundle_file(dir: &Path, name: &'static str) -> Result<Option<Vec<u8>>, String> {
-    let path = dir.join(name);
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+/// Whether one file of the bundle, by a name spec §9 lists, is present, read
+/// without following a link (`symlink_metadata`): `false` when absent. A link
+/// of any kind, a folder, a device or a FIFO is refused, unopened, and the
+/// bundle is then unreadable (spec §9.1). On Windows a junction or a symbolic
+/// link is a link, and a cloud placeholder or a compressed file is a regular
+/// file, as std reads them.
+fn bundle_file_present(dir: &Path, name: &'static str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(dir.join(name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(format!("{name}: {e}")),
         Ok(meta) if !meta.file_type().is_file() => Err(format!(
             "{name} is not a regular file of the bundle folder (a link, a folder, a device or \
              a FIFO): not opened (spec §9.1)"
         )),
-        Ok(_) => std::fs::read(&path)
-            .map(Some)
-            .map_err(|e| format!("{name}: {e}")),
+        Ok(_) => Ok(true),
     }
+}
+
+/// One file of the bundle, read only if [`bundle_file_present`] says it is
+/// a regular file: `None` when absent. A file that cannot be read leaves the
+/// bundle unreadable.
+fn read_bundle_file(dir: &Path, name: &'static str) -> Result<Option<Vec<u8>>, String> {
+    if !bundle_file_present(dir, name)? {
+        return Ok(None);
+    }
+    std::fs::read(dir.join(name))
+        .map(Some)
+        .map_err(|e| format!("{name}: {e}"))
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) -> Result<T, String> {
@@ -307,40 +318,59 @@ impl Bundle {
     /// regular file (spec §9.1). Each file is read once.
     pub fn load(dir: &Path) -> Result<Self, String> {
         check_bundle_folder(dir)?;
-        // Every file spec §9 lists is typed and read before any is parsed,
-        // so a link or an unreadable file leaves the bundle unreadable
-        // whichever file it is, `REPORT.md` included.
-        let manifest_bytes = read_bundle_file(dir, "MANIFEST.json")?;
-        let mut covered: Vec<(&'static str, Option<Vec<u8>>)> = Vec::new();
-        for name in REQUIRED_FILES.into_iter().chain(OPTIONAL_FILES) {
-            covered.push((name, read_bundle_file(dir, name)?));
+        // Every file spec §9 lists is typed before any is opened, so a link
+        // leaves the bundle unreadable whichever file it is, `REPORT.md`
+        // included. Then each is read, hashed and parsed in turn, and its
+        // bytes are let go before the next is read: the bundle is never held
+        // twice in memory.
+        for name in ["MANIFEST.json"]
+            .into_iter()
+            .chain(REQUIRED_FILES)
+            .chain(OPTIONAL_FILES)
+        {
+            bundle_file_present(dir, name)?;
         }
-        let bytes = |name: &str| {
-            covered
-                .iter()
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, b)| b.as_deref())
+        let mut covered: Vec<(&'static str, Option<(String, u64)>)> = Vec::new();
+        let mut read = |name: &'static str| -> Result<Option<Vec<u8>>, String> {
+            let bytes = read_bundle_file(dir, name)?;
+            covered.push((
+                name,
+                bytes.as_deref().map(|b| (sha256_hex(b), b.len() as u64)),
+            ));
+            Ok(bytes)
         };
-        let bundle = Self {
+        let manifest = parse_json(
+            "MANIFEST.json",
+            read_bundle_file(dir, "MANIFEST.json")?.as_deref(),
+        )?;
+        let identity = parse_json("identity.json", read("identity.json")?.as_deref())?;
+        let actions = parse_jsonl("actions.jsonl", read("actions.jsonl")?.as_deref())?;
+        let erasures = parse_jsonl("erasures.jsonl", read("erasures.jsonl")?.as_deref())?;
+        let events = parse_jsonl("events.jsonl", read("events.jsonl")?.as_deref())?;
+        let blocks = parse_jsonl("blocks.jsonl", read("blocks.jsonl")?.as_deref())?;
+        let configs = parse_jsonl(
+            "config_archive.jsonl",
+            read("config_archive.jsonl")?.as_deref(),
+        )?;
+        // Absent on bundles exported before the file existed. Those carry no
+        // `snapshot_hash` either, so the empty vec is the truthful reading; a
+        // bundle that DOES commit to a snapshot and ships no row is caught by
+        // the verifier, not here.
+        let snapshots = parse_jsonl("snapshots.jsonl", read("snapshots.jsonl")?.as_deref())?;
+        // Not parsed: only its bytes are held to the manifest.
+        read("REPORT.md")?;
+        Ok(Self {
             dir: dir.to_path_buf(),
-            manifest: parse_json("MANIFEST.json", manifest_bytes.as_deref())?,
-            identity: parse_json("identity.json", bytes("identity.json"))?,
-            actions: parse_jsonl("actions.jsonl", bytes("actions.jsonl"))?,
-            erasures: parse_jsonl("erasures.jsonl", bytes("erasures.jsonl"))?,
-            events: parse_jsonl("events.jsonl", bytes("events.jsonl"))?,
-            blocks: parse_jsonl("blocks.jsonl", bytes("blocks.jsonl"))?,
-            configs: parse_jsonl("config_archive.jsonl", bytes("config_archive.jsonl"))?,
-            // Absent on bundles exported before the file existed. Those
-            // carry no `snapshot_hash` either, so the empty vec is the
-            // truthful reading; a bundle that DOES commit to a snapshot
-            // and ships no row is caught by the verifier, not here.
-            snapshots: parse_jsonl("snapshots.jsonl", bytes("snapshots.jsonl"))?,
-            covered: covered
-                .iter()
-                .map(|(name, b)| (*name, b.as_deref().map(|b| (sha256_hex(b), b.len() as u64))))
-                .collect(),
-        };
-        Ok(bundle)
+            manifest,
+            identity,
+            actions,
+            erasures,
+            events,
+            blocks,
+            configs,
+            snapshots,
+            covered,
+        })
     }
 
     /// The SHA-256 and size of a file the manifest covers, as `load` read

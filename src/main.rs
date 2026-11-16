@@ -6,13 +6,15 @@
 //! the ATTRIBUTION level is seed-keyed and out of scope by design (spec §8, §10).
 //!
 //! Exit codes:
-//! - 0: structural verification passed;
+//! - 0: structural verification passed, or `--help` / `--version` asked for;
 //! - 1: a discrepancy was found;
 //! - 2: usage error, or the bundle could not be read;
 //! - 3: no discrepancy, and slots no leaf holds remain at Level 1: gaps
 //!   that leave linkage unproven, or a sealed block whose root is then not
 //!   judged (spec §10).
 
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -21,26 +23,46 @@ use pylae_verify::verify::{self, Outcome, Report};
 use pylae_verify::SPEC_VERSION;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let dir = match args.get(1).map(String::as_str) {
-        Some("-h" | "--help") | None => {
-            usage();
-            return ExitCode::from(2);
+    // `args_os`: a folder name need not be Unicode, and reading it must not
+    // stop the verifier.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let dir = match args.as_slice() {
+        [one] if one == "-h" || one == "--help" => {
+            print!("{}", usage());
+            return ExitCode::SUCCESS;
         }
-        Some("--version") => {
+        [one] if one == "--version" => {
             println!(
                 "pylae-verify {} (evidence format spec {SPEC_VERSION})",
                 env!("CARGO_PKG_VERSION")
             );
             return ExitCode::SUCCESS;
         }
-        Some(p) => p,
+        [one] if one.to_string_lossy().starts_with('-') => {
+            eprintln!(
+                "error: unknown option {} (a folder whose name starts with '-' goes after --)",
+                shown(&one.to_string_lossy())
+            );
+            eprint!("{}", usage());
+            return ExitCode::from(2);
+        }
+        [one] => Path::new(one),
+        [dashes, one] if dashes == "--" => Path::new(one),
+        [] => {
+            eprint!("{}", usage());
+            return ExitCode::from(2);
+        }
+        _ => {
+            eprintln!("error: one bundle folder, and nothing else");
+            eprint!("{}", usage());
+            return ExitCode::from(2);
+        }
     };
 
-    let bundle = match Bundle::load(Path::new(dir)) {
+    let bundle = match Bundle::load(dir) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", shown(&e));
             return ExitCode::from(2);
         }
     };
@@ -55,13 +77,41 @@ fn main() -> ExitCode {
     }
 }
 
-fn usage() {
-    eprintln!("pylae-verify {}", env!("CARGO_PKG_VERSION"));
-    eprintln!("Independent structural verifier for Pylae evidence bundles.\n");
-    eprintln!("Usage:");
-    eprintln!("  pylae-verify <bundle-dir>     verify an exported evidence bundle");
-    eprintln!("  pylae-verify --version");
-    eprintln!("  pylae-verify --help");
+fn usage() -> String {
+    format!(
+        "pylae-verify {}\n\
+         Independent structural verifier for Pylae evidence bundles.\n\n\
+         Usage:\n  \
+         pylae-verify <bundle-dir>     verify an exported evidence bundle\n  \
+         pylae-verify -- <bundle-dir>  the same, for a folder whose name starts with '-'\n  \
+         pylae-verify --version\n  \
+         pylae-verify --help\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// A value the bundle supplied, as the report prints it: every character
+/// `char::escape_debug` escapes is written as `\u{…}`, so nothing the bundle
+/// carries moves the cursor, starts a line or reorders the text in the
+/// auditor's terminal. That is a control character, a line or paragraph
+/// separator, a bidirectional or other format character, a space other than
+/// U+0020, a combining mark, and a private-use or unassigned code point.
+/// Backslashes and quotes stay as they are: a Windows path reads as one.
+///
+/// TRADEOFF: a folder name written with combining marks (decomposed, as some
+/// macOS paths are) prints them as `\u{…}` too. Escaping by a narrower set
+/// would need a Unicode category table this crate does not carry, and an
+/// invisible character the narrower set missed would reach the terminal.
+fn shown(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | '\'') || c.escape_debug().nth(1).is_none() {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+        }
+    }
+    out
 }
 
 fn section(title: &str, problems: &[String]) {
@@ -75,13 +125,13 @@ fn section(title: &str, problems: &[String]) {
 
 fn list(lines: &[String]) {
     for l in lines {
-        println!("           - {l}");
+        println!("           - {}", shown(l));
     }
 }
 
 fn notes(lines: &[String]) {
     for l in lines {
-        println!("  [note] {l}");
+        println!("  [note] {}", shown(l));
     }
 }
 
@@ -90,17 +140,21 @@ fn print_report(b: &Bundle, r: &Report) {
         "pylae-verify {} — structural verification (evidence format spec {SPEC_VERSION})",
         env!("CARGO_PKG_VERSION")
     );
-    println!("bundle: {}", b.dir.display());
-    if !b.identity.tool_version.is_empty() {
-        println!("exported by Pylae {}", b.identity.tool_version);
+    println!("bundle: {}", shown(&b.dir.display().to_string()));
+    // The manifest's version is the one the erasure rule judges by; a
+    // different one in identity.json is a discrepancy, listed below.
+    if !b.manifest.tool_version.is_empty() {
+        println!("exported by Pylae {}", shown(&b.manifest.tool_version));
     }
+    let by_class = r.leaves_by_class;
     println!(
-        "leaves: {} (actions {}, erasures {}, events {}) · blocks: {} · snapshots: {} · \
-         config artifacts: {}",
+        "leaves: {} (actions {}, responses {}, erasures {}, events {}) · blocks: {} · \
+         snapshots: {} · config artifacts: {}",
         r.leaf_count,
-        b.actions.len(),
-        b.erasures.len(),
-        b.events.len(),
+        by_class.actions,
+        by_class.responses,
+        by_class.erasures,
+        by_class.events,
         r.block_count,
         r.snapshot_count,
         b.configs.len(),
@@ -196,9 +250,7 @@ fn print_report(b: &Bundle, r: &Report) {
             "  [note] {} config anchor(s) not resolvable (report-only, spec §9.2):",
             r.config_unresolved.len()
         );
-        for u in &r.config_unresolved {
-            println!("           - {u}");
-        }
+        list(&r.config_unresolved);
     }
 
     println!("\nLevel 2 — attribution (authorship / anti-operator tamper):");

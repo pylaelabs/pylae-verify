@@ -3,6 +3,9 @@
 # ref, attested by GitHub's OIDC issuer and recorded in the public Rekor log;
 # there is no long-lived signing key to hold or leak. README "Verify a
 # release binary" shows the matching `cosign verify-blob` invocation.
+#
+# Every action is pinned to a commit, with the tag or branch it was resolved
+# from beside it: a tag or a branch can be moved, a commit cannot.
 name: release
 
 on:
@@ -13,7 +16,20 @@ permissions:
   contents: read
 
 jobs:
+  # A release is built only from a tag that names the version Cargo.toml
+  # declares, so the signed binary's `--version` is its tag's.
+  check-tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The tag names the version Cargo.toml declares
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash .github/check-tag.sh "$TAG"
+
   build:
+    needs: check-tag
     strategy:
       matrix:
         include:
@@ -25,9 +41,10 @@ jobs:
     # The tests run here too: a regression that hangs must not hold a runner.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -49,24 +66,24 @@ jobs:
           else
             tar czf "$name.tar.gz" "$name"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: pylae-verify-*.*
 
   publish:
-    needs: build
+    needs: [check-tag, build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write   # create the GitHub release
       id-token: write   # OIDC token for cosign keyless signing
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Checksum and sign
         working-directory: dist
         run: |

@@ -2,6 +2,7 @@
 name = "pylae-verify"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Independent, open-source verifier for Pylae audit-evidence bundles"
 repository = "https://github.com/pylaelabs/pylae-verify"

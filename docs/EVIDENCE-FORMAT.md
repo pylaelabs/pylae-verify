@@ -736,6 +736,12 @@ the producer.
   `block_number` two lines hold as a discrepancy; it MAY verify a file out of order by
   sorting it, and reports the order as a note.
 
+**What `identity.json` says of the rest (normative).** Its `last_sealed_version` is the
+highest `last_chain_version` of a block whose header is in the domain (§10), 0 with none, and
+its `tool_version` is the one `MANIFEST.json` carries. A verifier MUST report as a
+discrepancy a bundle where either differs, or whose `identity.json` lacks
+`last_sealed_version`.
+
 **Timestamp normalization.** The chain leaf commits the timestamp in the deployment's
 `to_rfc3339()` form (explicit `+00:00` offset); the JSON export serializes `DateTime<Utc>`
 with a `Z` suffix. A verifier MUST map a trailing `Z` to `+00:00` before recomputing. (An
@@ -1030,7 +1036,8 @@ it covers.
   `chain_version` order, checking each `prev_hash` links to the predecessor (first → genesis
   §4); recompute every block's Merkle and block root, and hold its `last_chain_hash` to its
   last leaf (§7); enforce the tombstone rule (§6) and config resolution (§9.2); verify
-  `MANIFEST.json` (§9.1). Level 1 concludes one of three:
+  `MANIFEST.json` (§9.1), and hold `identity.json` to the blocks and to the manifest (§9).
+  Level 1 concludes one of three:
   - **PASSED** — every check holds, and every slot up to the highest a leaf holds holds one;
   - **GAPS** — no check fails, and slots no leaf holds remain. A gap is neither passed nor
     failed: whether something explains it is Level 2's question;
@@ -1041,8 +1048,8 @@ it covers.
   wrote it: whoever can rewrite every row can recompute every keyless hash.
 - **The domain.** A slot and a block number are integers from 1 to 2^53 − 1, the largest
   integer every JSON reader holds exactly. A leaf in a slot outside the domain, and a block
-  header with a number, a slot or a range outside it, are discrepancies, and a verifier MUST
-  NOT use such a value as a bound of what it reads.
+  header with a number, a slot or a range outside it, or a range that ends before it starts,
+  are discrepancies, and a verifier MUST NOT use such a value as a bound of what it reads.
 - **Level 2 — ATTRIBUTION (seed-required).** Verify HMAC event signatures and the Ed25519
   report (§8), and what signed records explain (below). Only possible for a party holding
   the deployment seed (or the seed-derived material). A keyless verifier MUST report this

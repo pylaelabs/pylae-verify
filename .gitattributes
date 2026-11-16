@@ -2,3 +2,5 @@
 # rewrote their line endings (Git for Windows does by default) would make every
 # bundle fail its own manifest.
 tests/fixtures/** -text
+# A shell script checked out with CRLF does not run under bash.
+*.sh text eol=lf

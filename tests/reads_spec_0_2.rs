@@ -3,8 +3,6 @@
 //! by the rule 0.2 writes, `response_hash` on an erased row is judged by the
 //! version that exported the bundle, the conformance bundle carries a leaf of
 //! every newly signed type, and the frozen demo still verifies.
-//!
-//! Outcome tests, written from the requirement before the change exists.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -45,8 +43,8 @@ fn says_spec_0_2(text: &str) -> bool {
 
 // ── The version it reads ─────────────────────────────────────────────────
 
-/// **Promise (D):** "`--version` and the first line of the report say
-/// «spec 0.2»."
+/// **Guarantee:** `--version` and the first line of the report say
+/// «spec 0.2».
 #[test]
 fn the_version_and_the_reports_first_line_say_spec_0_2() {
     let out = Command::new(env!("CARGO_BIN_EXE_pylae-verify"))
@@ -61,8 +59,8 @@ fn the_version_and_the_reports_first_line_say_spec_0_2() {
     assert!(says_spec_0_2(first), "the report's first line: {first}");
 }
 
-/// **Promise (D):** "The README («Try it», with «spec 0.2») and VERSIONING,
-/// up to date."
+/// **Guarantee:** the README's «Try it» shows «spec 0.2», and VERSIONING
+/// names spec 0.2.
 #[test]
 fn the_readme_try_it_and_versioning_name_spec_0_2() {
     let readme = std::fs::read_to_string("README.md").expect("README.md");
@@ -186,11 +184,28 @@ impl Written {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create the bundle directory");
+        // The sealed frontier as the producer records it: the highest last
+        // slot of a block whose header is in the domain, 0 with none.
+        let domain = 1..=(1_i64 << 53) - 1;
+        let frontier = blocks
+            .iter()
+            .filter(|b| {
+                let (n, first, last) = (
+                    b["block_number"].as_i64(),
+                    b["first_chain_version"].as_i64(),
+                    b["last_chain_version"].as_i64(),
+                );
+                matches!((n, first, last), (Some(n), Some(f), Some(l))
+                    if domain.contains(&n) && domain.contains(&f) && domain.contains(&l) && f <= l)
+            })
+            .filter_map(|b| b["last_chain_version"].as_i64())
+            .max()
+            .unwrap_or(0);
         let blocks: String = blocks.iter().map(|b| format!("{b}\n")).collect();
         let identity = json!({
             "stored_seed_fingerprint": FINGERPRINT,
             "instance_id": null,
-            "last_sealed_version": 0,
+            "last_sealed_version": frontier,
             "tool_version": "0.2.5",
         })
         .to_string();
@@ -249,9 +264,9 @@ fn a_sealed_block_short_of_slot_three() -> Chain {
 
 // ── A sealed block with a slot no leaf holds ─────────────────────────────
 
-/// **Promise (D):** "With no other discrepancy, a sealed block with a slot no
+/// **Guarantee:** with no other discrepancy, a sealed block with a slot no
 /// leaf holds gives GAPS and exits with 3, with the block named and its root
-/// not judged."
+/// not judged.
 #[test]
 fn a_sealed_block_short_of_a_leaf_and_nothing_else_is_gaps_with_the_block_named() {
     let chain = a_sealed_block_short_of_slot_three();
@@ -296,7 +311,7 @@ fn a_sealed_block_short_of_a_leaf_and_nothing_else_is_gaps_with_the_block_named(
     );
 }
 
-/// **Promise (D), its control half:** "with no other discrepancy" — the
+/// **Control half of the guarantee above:** the
 /// same block beside an altered leaf fails, exit 1.
 #[test]
 fn a_sealed_block_short_of_a_leaf_beside_a_discrepancy_is_failed() {
@@ -310,7 +325,7 @@ fn a_sealed_block_short_of_a_leaf_beside_a_discrepancy_is_failed() {
     assert_eq!(code, 1, "{report}");
 }
 
-/// **Promise (D, and spec §10, Sealing):** a sealed block with a slot no
+/// **Guarantee (spec §10, Sealing):** a sealed block with a slot no
 /// leaf holds has "its root not judged" — so the report's Merkle line never
 /// presents it under `[ok]`, which would say the root was checked and held:
 /// it is a gap, `[gap]`.
@@ -346,7 +361,7 @@ fn the_merkle_line_of_a_sealed_block_short_of_a_leaf_is_a_gap_not_ok() {
     );
 }
 
-/// **Promise (D):** "The README («Try it», with «spec 0.2») … up to date" —
+/// **Guarantee:** the README is up to date with spec 0.2 —
 /// it names no other spec version, and its table of exit codes counts the
 /// sealed block with a slot no leaf holds under exit 3, which that block
 /// gives.
@@ -405,8 +420,8 @@ fn claim(slot: i64, stamp: &str, extra: Value) -> Value {
     json!({ "insert_failed_non_buffered": { "drops": [drop] } })
 }
 
-/// **Promise (D):** "It reads the claims with the rule of 16c, as 0.2 writes
-/// it" — "its carrier is above the slot it explains". A claim carried by a
+/// **Guarantee:** claims are read by the rule spec 0.2 writes: a claim's
+/// carrier is above the slot it explains. A claim carried by a
 /// leaf below the slot it names is read as nothing: it locates no leaf.
 ///
 /// Control half: the same claim carried above the slot locates the leaf
@@ -450,11 +465,10 @@ fn a_claim_whose_carrier_is_below_the_slot_it_names_is_not_read() {
     );
 }
 
-/// **Promise (D), as 0.2 writes the 16c rule:** "with no date rule". A claim
+/// **Guarantee:** spec 0.2 holds a claim to no rule on its dates. A claim
 /// whose dates fall in any order relative to its carrier and its neighbours
 /// is read the same: here it states an `attempted_at` after its carrier's
-/// timestamp, and still locates the leaf after its slot. Control: green
-/// before the change, if no date rule exists.
+/// timestamp, and still locates the leaf after its slot.
 #[test]
 fn a_claim_is_read_whatever_its_dates() {
     let wrong = "f".repeat(64);
@@ -471,8 +485,8 @@ fn a_claim_is_read_whatever_its_dates() {
     assert_eq!(bundle.report().located, [4]);
 }
 
-/// **Promise (D, §9.3 as 0.2 writes it):** "a `prev_hash` that is null reads
-/// as absent" — a claim with `prev_hash: null` in a `proxy.chain_gap` leaf
+/// **Guarantee (spec §9.3):** a `prev_hash` that is null reads as absent —
+/// a claim with `prev_hash: null` in a `proxy.chain_gap` leaf
 /// that recomputes is still its slot's witness, as the same claim without
 /// the field: it locates the leaf after its slot, which is not chained onto
 /// its stamp.
@@ -504,8 +518,8 @@ fn a_claim_whose_prev_hash_is_null_is_read_as_one_without_it() {
     );
 }
 
-/// **Promise (D), the edge of the rule:** "its carrier is above the slot it
-/// explains" — a claim naming its carrier's own slot is no claim. It is not
+/// **Guarantee, the edge of the rule:** a claim's carrier is above the slot
+/// it explains, so a claim naming its carrier's own slot is no claim. It is not
 /// read, so it is not counted among the claims that state no `prev_hash`.
 ///
 /// Control half: the same claim, without `prev_hash`, naming a slot below
@@ -610,9 +624,9 @@ fn an_action_row_that_holds_no_leaf_is_a_named_discrepancy() {
 
 // ── An erased row that keeps response_hash ───────────────────────────────
 
-/// **Promise (D):** "An erased row that keeps `response_hash` is a note if
-/// the bundle was exported by a version before 0.2.5, and FAIL in every other
-/// case."
+/// **Guarantee:** an erased row that keeps `response_hash` is a note if
+/// the bundle was exported by a version before 0.2.5, and a failure in every
+/// other case.
 #[test]
 fn an_erased_row_keeping_response_hash_is_a_note_before_0_2_5_and_fails_otherwise() {
     let cases: [(&str, bool); 9] = [
@@ -677,9 +691,9 @@ const NEWLY_SIGNED: [&str; 9] = [
     "storage.log_truncation_receipt",
 ];
 
-/// **Promise (D):** "A bundle that carries a leaf of each newly signed type,
-/// `chain.finding_observed` included, verifies. It is the conformance bundle,
-/// regenerated from the core."
+/// **Guarantee:** a bundle that carries a leaf of each type spec 0.2 adds to
+/// the signed list, `chain.finding_observed` included, verifies: the
+/// conformance bundle.
 #[test]
 fn the_conformance_bundle_carries_a_leaf_of_every_newly_signed_type_and_verifies() {
     let b = Bundle::load(Path::new(CONFORMANCE)).expect("the conformance bundle loads");
@@ -700,9 +714,9 @@ fn the_conformance_bundle_carries_a_leaf_of_every_newly_signed_type_and_verifies
     assert_eq!(code, 0, "{report}");
 }
 
-/// **Promise (D):** "The frozen demo (`tests/fixtures/demo-bundle`, exported
-/// by 0.2.1) still verifies." Control: green before the change, and it must
-/// stay so — and stay the 0.2.1 export, not one regenerated over it.
+/// **Guarantee:** the frozen demo (`tests/fixtures/demo-bundle`, exported
+/// by 0.2.1) still verifies, and stays the 0.2.1 export, not one regenerated
+/// over it.
 #[test]
 fn the_frozen_demo_is_still_the_0_2_1_export_and_still_verifies() {
     let b = Bundle::load(Path::new(DEMO)).expect("the demo loads");

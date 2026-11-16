@@ -36,6 +36,8 @@ pub struct Report {
     pub genesis_error: Option<String>,
     pub manifest_problems: Vec<String>,
     pub leaf_count: usize,
+    /// `leaf_count` by class: they add up to it.
+    pub leaves_by_class: LeavesByClass,
     pub leaf_mismatches: Vec<String>,
     /// Leaves the walk could not recompute because no predecessor hash was
     /// available. Kept apart from `leaf_mismatches`: nothing was found wrong
@@ -78,6 +80,16 @@ pub struct Report {
     pub located: Vec<i64>,
     /// Report-only lines about the claims Level 1 reads.
     pub claim_notes: Vec<String>,
+}
+
+/// The leaves placed, by class: one per slot, so they add up to
+/// [`Report::leaf_count`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LeavesByClass {
+    pub actions: usize,
+    pub responses: usize,
+    pub erasures: usize,
+    pub events: usize,
 }
 
 /// What Level 1 concludes about a bundle.
@@ -288,6 +300,27 @@ pub fn verify(b: &Bundle) -> Report {
         );
     }
     r.leaf_count = index.len();
+    // By class, over the leaves placed: one per slot, so the four add up to
+    // `leaf_count` even where two leaves claim a slot.
+    for leaf in index.values() {
+        match leaf {
+            Leaf::Action(_) => r.leaves_by_class.actions += 1,
+            Leaf::Response(_) => r.leaves_by_class.responses += 1,
+            Leaf::Erasure(_) => r.leaves_by_class.erasures += 1,
+            Leaf::Event(_) => r.leaves_by_class.events += 1,
+        }
+    }
+
+    // ── What the bundle says of itself twice (spec §9) ─────────────────────
+    // The manifest and identity.json name one producer; the report prints
+    // the manifest's, which is the one the erasure rule judges by.
+    if b.identity.tool_version != b.manifest.tool_version {
+        r.manifest_problems.push(format!(
+            "MANIFEST.json and identity.json name different producer versions, {:?} and {:?} \
+             (spec §9)",
+            b.manifest.tool_version, b.identity.tool_version
+        ));
+    }
 
     // Stored hash by version, for O(1) predecessor lookup during the walk.
     let stored_by_cv: HashMap<i64, &str> = index
@@ -427,8 +460,10 @@ pub fn verify(b: &Bundle) -> Report {
                 e.target_action_id
             ));
         }
-        match action_by_id.get(e.target_action_id.as_str()) {
-            Some(a) => match a.redacted_marker_hash.as_deref() {
+        // An erasure whose action holds no leaf, neither its own slot nor a
+        // response's, finds no row: the bundle carries none for it (spec §9).
+        if let Some(a) = action_by_id.get(e.target_action_id.as_str()) {
+            match a.redacted_marker_hash.as_deref() {
                 Some(m) if m == recomputed => {}
                 Some(_) => r.tombstone_problems.push(format!(
                     "action {}: redacted_marker_hash != recomputed tombstone",
@@ -438,8 +473,7 @@ pub fn verify(b: &Bundle) -> Report {
                     "action {}: erased but carries no redacted_marker_hash",
                     e.target_action_id
                 )),
-            },
-            None => { /* target action outside the exported window: acceptable */ }
+            }
         }
     }
     // What an erased row still carries (spec §6: a partial erasure MUST be
@@ -670,6 +704,25 @@ pub fn verify(b: &Bundle) -> Report {
             ));
         }
         prev_merkle = Some(&bl.merkle_root);
+    }
+    // The sealed frontier identity.json records is the highest slot a block
+    // whose header is in the domain reaches, 0 with none (spec §9), as the
+    // producer computes it. Dropping blocks from the end leaves it behind.
+    let frontier = blocks
+        .iter()
+        .filter(|bl| !header_out_of_domain(bl))
+        .map(|bl| bl.last_chain_version)
+        .max()
+        .unwrap_or(0);
+    match b.identity.last_sealed_version {
+        Some(recorded) if recorded == frontier => {}
+        Some(recorded) => r.block_problems.push(format!(
+            "identity.json records last_sealed_version {recorded}, and the blocks reach {frontier} \
+             (spec §9)"
+        )),
+        None => r.block_problems.push(format!(
+            "identity.json has no last_sealed_version, and the blocks reach {frontier} (spec §9)"
+        )),
     }
 
     // ── Config anchors (spec §9.2, report-only) ────────────────────────────
@@ -944,15 +997,16 @@ const PIN_DEMOTED_EVENT: &str = "pin.demoted_pending_revalidation";
 /// rule-set fingerprints any demoted tool pin names.
 ///
 /// Returns the anchors keyed by hash (so one hash anchored twice is one
-/// anchor) and, when the bundle carries no anchor leaf at all, the note
-/// that says so. That case is a real deployment state, not damage: a
-/// deployment with no usable identity emits no such event. It is reported
+/// anchor) and, when the bundle carries no `compliance.config_active` leaf,
+/// the note that says so. That case is a real deployment state, not damage:
+/// a deployment with no usable identity emits no such event. It is reported
 /// rather than passed over, because "the archive is complete" and "nothing
-/// told me what complete means" are different answers.
+/// told me what complete means" are different answers. The anchors a
+/// demoted pin names are collected either way.
 fn collect_config_anchors(events: &[EventRow]) -> (BTreeMap<String, &'static str>, Option<String>) {
     let mut anchors: BTreeMap<String, &'static str> = BTreeMap::new();
 
-    match events
+    let note = match events
         .iter()
         .filter(|e| e.event_type == CONFIG_ANCHOR_EVENT)
         .max_by_key(|e| e.chain_version)
@@ -972,22 +1026,18 @@ fn collect_config_anchors(events: &[EventRow]) -> (BTreeMap<String, &'static str
             {
                 anchors.insert(h.to_string(), "active effective rules");
             }
+            None
         }
-        None => {
-            return (
-                anchors,
-                Some(
-                    "no compliance.config_active leaf: this bundle names no anchors, so the \
-                     config archive cannot be checked for completeness (spec §9.2)"
-                        .to_string(),
-                ),
-            );
-        }
-    }
+        None => Some(
+            "no compliance.config_active leaf: the active configuration names no anchors, so \
+             the config archive cannot be checked for completeness (spec §9.2)"
+                .to_string(),
+        ),
+    };
 
     // Pin fingerprints surface only for pins that were demoted, so they
     // are not a pin list and §9.2 says they must not be read as one. They
-    // are still anchors when they appear.
+    // are still anchors when they appear, with or without the leaf above.
     for e in events.iter().filter(|e| e.event_type == PIN_DEMOTED_EVENT) {
         for field in ["prev_rules_version", "current_rules_version"] {
             if let Some(h) = e.details.get(field).and_then(serde_json::Value::as_str) {
@@ -998,12 +1048,16 @@ fn collect_config_anchors(events: &[EventRow]) -> (BTreeMap<String, &'static str
         }
     }
 
-    (anchors, None)
+    (anchors, note)
 }
 
-/// First 12 characters of a hash, for report lines.
+/// First 12 characters of a hash, for report lines. Cut at a character, never
+/// inside one: the hash is the bundle's word and need not be ASCII.
 fn short(hash: &str) -> &str {
-    &hash[..12.min(hash.len())]
+    match hash.char_indices().nth(12) {
+        Some((end, _)) => &hash[..end],
+        None => hash,
+    }
 }
 
 /// Obtain a manifest payload from an archived `config_archive` body, by the
