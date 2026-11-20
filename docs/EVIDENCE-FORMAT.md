@@ -575,9 +575,14 @@ completeness; it is **not** part of the keyless guarantee.
   deployment listed it as outstanding in an authenticated record kept beside the key,
   never in the database, and populated only from what the deployment's own processes
   opened first-hand: what the running process opened, and what the previous run's record
-  listed and its boot could not settle. What that leaves is a slot settled after the last checkpoint of a run that
-  then dies uncleanly, and the standing fact that whoever holds the producer's
-  filesystem holds its key.
+  listed and its boot could not settle. What that leaves is a slot settled after the last
+  checkpoint of a run that then ends uncleanly; a slot that an earlier run's record lists,
+  while that record is still beside the key; and the standing fact that whoever holds the
+  producer's filesystem holds its key. The database names which record a boot reads, and
+  the owner removes the earlier ones once the database names its own; one is left behind
+  when a removal fails, when a run ends before removing it, or when a process that has
+  lost the chain writes its own again, and whoever writes the database can then name it in
+  place of the current one.
 - **Insurability report (Ed25519).** The one artifact designed for asymmetric third-party
   checking. It is **not part of the evidence bundle** — `pylae chain export` does not write
   it — and it is specified here because §8 is where every seed-keyed construction lives.
