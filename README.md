@@ -179,8 +179,10 @@ Both bundles under `tests/fixtures/` are written by the producer's own export pa
 
 `demo-bundle` is frozen: it is the bundle Pylae 0.2.1 exported, kept as the evidence an older
 producer left, which every later release of this tool must still read. It covers breadth: 50
-action leaves, 13 erasures, a signed event leaf and sealed blocks. `conformance-bundle` is
-regenerated from the producer's tree:
+action leaves, 13 erasures, a signed event leaf and sealed blocks. Its archived CVE feed
+(`config_archive.jsonl`, kind `cve_feed`) is the placeholder list Pylae 0.2.1 shipped: all but
+one of its entries name an advisory that does not exist or that concerns other software.
+`conformance-bundle` is regenerated from the producer's tree:
 
 ```bash
 # in the Pylae core repo
