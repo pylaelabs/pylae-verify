@@ -1,15 +1,21 @@
 //! Evidence-bundle reading and parsing — Pylae Evidence Format Spec §9.
 //!
 //! Reads a `pylae chain export` directory into typed rows. Only the fields the
-//! verifier needs are deserialized; the exporter's other columns are ignored.
+//! verifier needs are deserialized; the exporter's other columns are ignored,
+//! except for their member names: an object that repeats one, at any depth of
+//! any file or embedded document, leaves the bundle unreadable.
 //! All I/O and parsing is fallible — nothing here panics on malformed input.
 #![allow(dead_code)]
 
+use serde::de::{Deserializer as _, IgnoredAny, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::canonical::sha256_hex;
+use crate::verify::jws_payload;
 
 // ── MANIFEST.json ───────────────────────────────────────────────────────────
 #[derive(Debug, Deserialize)]
@@ -248,17 +254,142 @@ fn read_bundle_file(dir: &Path, name: &'static str) -> Result<Option<Vec<u8>>, S
         .map_err(|e| format!("{name}: {e}"))
 }
 
+/// A member name an object holds twice, and where in the document the second
+/// of the two starts.
+struct Repeat {
+    name: String,
+    at: usize,
+}
+
+/// The first member name, in document order, that an object of `json` repeats
+/// (spec §9): at any depth, names compared decoded, the content of every
+/// other string left unread. `None` when nothing is repeated, and when `json`
+/// is not a JSON document, which is for the caller's own read to judge.
+///
+/// WHY: the parser checks the grammar and this only looks for names, so no
+/// value is read differently for having been looked at, and a value the typed
+/// read ignores or cannot hold (a number no double holds, a lone surrogate,
+/// any nesting) hides no repeat. Neither pass recurses. A name is kept as its
+/// position while its object is open, and decoded once the object closes, so
+/// the cost in time and in memory stays linear in the document.
+fn repeated_name(json: &[u8]) -> Option<Repeat> {
+    serde_json::from_slice::<IgnoredAny>(json).ok()?;
+    // Where each name of the objects still open starts, and, for each of
+    // those objects, how many names were there before its own.
+    let mut names: Vec<usize> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut first: Option<usize> = None;
+    let mut at = 0;
+    while let Some(byte) = json.get(at) {
+        match byte {
+            b'"' => {
+                let end = string_end(json, at);
+                // In a document, only a member name has a colon after it.
+                let next = json[end..]
+                    .iter()
+                    .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                if next == Some(&b':') {
+                    names.push(at);
+                }
+                at = end;
+                continue;
+            }
+            b'{' => open.push(names.len()),
+            b'}' => {
+                let own = names.drain(open.pop().unwrap_or(0)..);
+                let mut seen = HashSet::new();
+                let second = own
+                    .into_iter()
+                    .find(|at| !seen.insert(member_name(json, *at)));
+                first = first.into_iter().chain(second).min();
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    first.map(|at| Repeat {
+        name: String::from_utf8_lossy(&member_name(json, at).unwrap_or_default()).into_owned(),
+        at,
+    })
+}
+
+/// Where the string that opens at `at` ends: the position after its closing
+/// quote.
+fn string_end(json: &[u8], at: usize) -> usize {
+    let mut i = at + 1;
+    while let Some(byte) = json.get(i) {
+        match byte {
+            b'"' => return i + 1,
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    json.len()
+}
+
+/// The string that opens at `at`, decoded to bytes, so that a lone surrogate,
+/// which no `String` holds, has one form however it is spelled. The parser
+/// decodes every string its grammar accepts; were one refused, `None` would
+/// stand for it, and two of them would count as a repeat.
+fn member_name(json: &[u8], at: usize) -> Option<Cow<'_, [u8]>> {
+    struct Bytes;
+    impl<'de> Visitor<'de> for Bytes {
+        type Value = Cow<'de, [u8]>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a member name")
+        }
+        fn visit_borrowed_bytes<E>(self, bytes: &'de [u8]) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(bytes))
+        }
+        fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(bytes.to_vec()))
+        }
+    }
+    serde_json::Deserializer::from_slice(&json[at..])
+        .deserialize_bytes(Bytes)
+        .ok()
+}
+
+/// The first name repeated in a document a config row embeds (spec §9): its
+/// `content`, whatever its kind, or the payload of a manifest's JWS. A body
+/// that is broken for another reason has none, and is left to the check of the
+/// config anchors (spec §9.2).
+fn repeated_name_in_content(row: &ConfigRow) -> Option<Repeat> {
+    repeated_name(row.content.as_bytes()).or_else(|| {
+        if row.kind != "manifest" || row.content.starts_with('{') {
+            return None;
+        }
+        let payload = jws_payload(&row.content).ok()?;
+        // The grammar check does not look at the encoding of a string.
+        repeated_name(std::str::from_utf8(&payload).ok()?.as_bytes())
+    })
+}
+
+/// Why `file` cannot be read: `object`, on its line `line`, repeats a name.
+fn malformed(file: &str, line: usize, object: &str, repeat: &Repeat) -> String {
+    format!(
+        "{file} line {line}: malformed: {object} repeats the member name \"{}\" (spec §9)",
+        repeat.name
+    )
+}
+
 fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) -> Result<T, String> {
     let bytes = bytes.ok_or_else(|| format!("{name}: absent from the bundle folder"))?;
+    if let Some(repeat) = repeated_name(bytes) {
+        let line = 1 + bytes[..repeat.at].iter().filter(|b| **b == b'\n').count();
+        return Err(malformed(name, line, "an object", &repeat));
+    }
     serde_json::from_slice(bytes).map_err(|e| format!("parse {name}: {e}"))
 }
 
 /// Parse a JSONL file into typed rows. An absent file is treated as empty
 /// (the exporter always writes the file, possibly zero-length); the manifest
-/// check reports a required one that is missing.
+/// check reports a required one that is missing. `embedded` finds a name
+/// repeated in a document the row carries as a string.
 fn parse_jsonl<T: for<'de> Deserialize<'de>>(
     name: &str,
     bytes: Option<&[u8]>,
+    embedded: impl Fn(&T) -> Option<Repeat>,
 ) -> Result<Vec<T>, String> {
     let Some(bytes) = bytes else {
         return Ok(Vec::new());
@@ -269,7 +400,14 @@ fn parse_jsonl<T: for<'de> Deserialize<'de>>(
         if line.trim().is_empty() {
             continue;
         }
+        if let Some(repeat) = repeated_name(line.as_bytes()) {
+            return Err(malformed(name, i + 1, "an object", &repeat));
+        }
         let row = serde_json::from_str(line).map_err(|e| format!("{name} line {}: {e}", i + 1))?;
+        if let Some(repeat) = embedded(&row) {
+            let object = "an object of the document in its content";
+            return Err(malformed(name, i + 1, object, &repeat));
+        }
         out.push(row);
     }
     Ok(out)
@@ -314,8 +452,10 @@ fn check_bundle_folder(dir: &Path) -> Result<(), String> {
 
 impl Bundle {
     /// Load and parse a bundle directory. Fails on any read or parse error,
-    /// and on a folder, or a file spec §9 lists, that is a link or not a
-    /// regular file (spec §9.1). Each file is read once.
+    /// on an object that repeats a member name, in a file or in a document
+    /// `config_archive.jsonl` embeds (spec §9), and on a folder, or a file
+    /// spec §9 lists, that is a link or not a regular file (spec §9.1). Each
+    /// file is read once.
     pub fn load(dir: &Path) -> Result<Self, String> {
         check_bundle_folder(dir)?;
         // Every file spec §9 lists is typed before any is opened, so a link
@@ -344,19 +484,26 @@ impl Bundle {
             read_bundle_file(dir, "MANIFEST.json")?.as_deref(),
         )?;
         let identity = parse_json("identity.json", read("identity.json")?.as_deref())?;
-        let actions = parse_jsonl("actions.jsonl", read("actions.jsonl")?.as_deref())?;
-        let erasures = parse_jsonl("erasures.jsonl", read("erasures.jsonl")?.as_deref())?;
-        let events = parse_jsonl("events.jsonl", read("events.jsonl")?.as_deref())?;
-        let blocks = parse_jsonl("blocks.jsonl", read("blocks.jsonl")?.as_deref())?;
+        let actions = parse_jsonl("actions.jsonl", read("actions.jsonl")?.as_deref(), |_| None)?;
+        let erasures = parse_jsonl("erasures.jsonl", read("erasures.jsonl")?.as_deref(), |_| {
+            None
+        })?;
+        let events = parse_jsonl("events.jsonl", read("events.jsonl")?.as_deref(), |_| None)?;
+        let blocks = parse_jsonl("blocks.jsonl", read("blocks.jsonl")?.as_deref(), |_| None)?;
         let configs = parse_jsonl(
             "config_archive.jsonl",
             read("config_archive.jsonl")?.as_deref(),
+            repeated_name_in_content,
         )?;
         // Absent on bundles exported before the file existed. Those carry no
         // `snapshot_hash` either, so the empty vec is the truthful reading; a
         // bundle that DOES commit to a snapshot and ships no row is caught by
         // the verifier, not here.
-        let snapshots = parse_jsonl("snapshots.jsonl", read("snapshots.jsonl")?.as_deref())?;
+        let snapshots = parse_jsonl(
+            "snapshots.jsonl",
+            read("snapshots.jsonl")?.as_deref(),
+            |_| None,
+        )?;
         // Not parsed: only its bytes are held to the manifest.
         read("REPORT.md")?;
         Ok(Self {

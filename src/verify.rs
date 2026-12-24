@@ -1083,14 +1083,24 @@ fn manifest_payload(content: &str) -> Result<serde_json::Value, String> {
         return serde_json::from_str(content)
             .map_err(|e| format!("embedded payload is not valid JSON: {e}"));
     }
+    serde_json::from_slice(&jws_payload(content)?)
+        .map_err(|e| format!("JWS payload is not valid JSON: {e}"))
+}
+
+/// The payload bytes of a compact JWS: its middle segment, decoded. The one
+/// extraction both the read of the bundle and the check of the address use,
+/// so neither looks at bytes the other does not.
+///
+/// # Errors
+/// Returns `Err` when `content` has no payload segment, or one that is not
+/// base64url.
+pub(crate) fn jws_payload(content: &str) -> Result<Vec<u8>, String> {
     let mut segments = content.split('.');
     let (_header, payload) = match (segments.next(), segments.next()) {
         (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => (h, p),
         _ => return Err("content is neither an embedded payload nor a compact JWS".into()),
     };
-    let raw = base64url_decode(payload)
-        .map_err(|e| format!("JWS payload segment does not decode: {e}"))?;
-    serde_json::from_slice(&raw).map_err(|e| format!("JWS payload is not valid JSON: {e}"))
+    base64url_decode(payload).map_err(|e| format!("JWS payload segment does not decode: {e}"))
 }
 
 /// base64url decode without padding (RFC 4648 §5), hand-rolled to keep this
