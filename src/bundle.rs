@@ -3,23 +3,48 @@
 //! Reads a `pylae chain export` directory into typed rows. Only the fields the
 //! verifier needs are deserialized; the exporter's other columns are ignored,
 //! except for their member names: an object that repeats one, at any depth of
-//! any file or embedded document, leaves the bundle unreadable.
+//! any file or embedded document, leaves the bundle unreadable. So does a row,
+//! a document or an entry of the manifest's `files` that is not a JSON object.
 //! All I/O and parsing is fallible — nothing here panics on malformed input.
 #![allow(dead_code)]
 
-use serde::de::{Deserializer as _, IgnoredAny, Visitor};
-use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use crate::canonical::sha256_hex;
 use crate::verify::jws_payload;
 
+/// A `T` written as a JSON object. The reader serde derives for a struct also
+/// takes a list of its values in the order the struct declares them, which is
+/// this program's order and no part of the format (spec §9).
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Members<T> {
+            type Value = T;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object (spec §9)")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, members: A) -> Result<T, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(members))
+            }
+        }
+        deserializer.deserialize_map(Members(PhantomData)).map(Self)
+    }
+}
+
 // ── MANIFEST.json ───────────────────────────────────────────────────────────
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
+    #[serde(deserialize_with = "entries")]
     pub files: Vec<ManifestEntry>,
     /// The version of the Pylae product that wrote the bundle — the exporter's,
     /// which is not necessarily the version that performed an erasure in it.
@@ -32,6 +57,11 @@ pub struct ManifestEntry {
     pub name: String,
     pub sha256: String,
     pub bytes: u64,
+}
+
+fn entries<'de, D: Deserializer<'de>>(files: D) -> Result<Vec<ManifestEntry>, D::Error> {
+    let files: Vec<Object<ManifestEntry>> = Deserialize::deserialize(files)?;
+    Ok(files.into_iter().map(|Object(entry)| entry).collect())
 }
 
 // ── identity.json ───────────────────────────────────────────────────────────
@@ -399,7 +429,9 @@ fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) ->
         let line = 1 + bytes[..repeat.at].iter().filter(|b| **b == b'\n').count();
         return Err(malformed(name, line, "an object", &repeat));
     }
-    serde_json::from_slice(bytes).map_err(|e| format!("parse {name}: {e}"))
+    let Object(document) =
+        serde_json::from_slice(bytes).map_err(|e| format!("parse {name}: {e}"))?;
+    Ok(document)
 }
 
 /// Parse a JSONL file into typed rows. An absent file is treated as empty
@@ -422,7 +454,8 @@ fn parse_jsonl<T: for<'de> Deserialize<'de>>(
         if let Some(repeat) = repeated_name(line.as_bytes()) {
             return Err(malformed(name, number, "an object", &repeat));
         }
-        let row = serde_json::from_str(line).map_err(|e| format!("{name} line {number}: {e}"))?;
+        let Object(row) =
+            serde_json::from_str(line).map_err(|e| format!("{name} line {number}: {e}"))?;
         if let Some(repeat) = embedded(&row) {
             let object = "an object of the document in its content";
             return Err(malformed(name, number, object, &repeat));

@@ -1563,60 +1563,37 @@ fn a_second_row_under_an_earlier_key_must_say_the_same() {
 /// **Guarantee:** a row that differs, and that cannot be read in one of the two
 /// exports, is a row changed, and hides nothing. It holds a number out of the
 /// range of a double, a lone surrogate or more nesting than the reader follows,
-/// or its line is not an object; and its bundle verifies on its own. A line of
-/// its class places it and says that it cannot be read, `RESULT` counts it, and
-/// the rest is reported: here a column at a later slot of the same file, and a
-/// row gone and a column in later files. The same line in both exports is no
-/// change.
+/// and its bundle verifies on its own. A line of its class places it and says
+/// that it cannot be read, `RESULT` counts it, and the rest is reported: here a
+/// column at a later slot of the same file, and a row gone and a column in
+/// later files. The same line in both exports is no change.
 ///
 /// **Kill mutations:** stop at a row that cannot be read, its file or the whole
 /// comparison; pass over it; leave it out of the count; do this for one of the
 /// two exports alone; read a line that is the same in both.
 #[test]
 fn a_row_that_cannot_be_read_is_changed_and_hides_no_other() {
-    let mut g = grown();
-    g.d.rebuild();
+    let g = grown();
     let (full, untold, last) = (g.d.slot(&g.full), g.d.slot(&g.untold), g.d.last());
     let mut later = g.d.cut(last - 1);
     later.action(&g.untold)["model_id"] = json!("another");
     later.row("blocks", "block_number", 7)["created_at"] = json!(at(600));
 
-    let action = g.d.action(&g.full).to_string();
-    let scored = |value: &str| {
-        let was = "\"blast_radius_score\":12";
-        assert!(action.contains(was), "premise: {was}");
-        let is = format!("\"blast_radius_score\":{value}");
-        let line = action.replacen(was, &is, 1);
-        ("actions", full, action.clone(), line)
-    };
-    // An event as a list of what the verifier reads of it, in its order.
-    let slot = g.d.slot(&g.bare) + 1;
-    let event = g.d.row("events", "chain_version", slot).clone();
-    let list = json!([
-        event["id"],
-        event["event_type"],
-        event["timestamp"],
-        event["details"],
-        event["chain_version"],
-        event["chain_hash"],
-        event["event_uid"],
-        event["signature"]
-    ]);
-    let listed = ("events", slot, event.to_string(), list.to_string());
+    // The one action with a score of 12 is `full`.
+    let score = |value: &str| format!("\"blast_radius_score\":{value}");
     let nested = "[".repeat(200) + &"]".repeat(200);
 
     let both = || [g.d.export("earlier"), later.export("later")];
     let good = both();
     let mut wrong = Vec::new();
-    for (what, (class, slot, line, unreadable)) in [
-        ("a number no double holds", scored("1e999")),
-        ("a lone surrogate", scored("\"\\ud800\"")),
-        ("two hundred levels", scored(&nested)),
-        ("a list for an object", listed),
+    for (what, value) in [
+        ("a number no double holds", "1e999"),
+        ("a lone surrogate", "\"\\ud800\""),
+        ("two hundred levels", nested.as_str()),
     ] {
         let bad = both();
         for folder in &bad {
-            folder.edit(&format!("{class}.jsonl"), &line, &unreadable);
+            folder.edit("actions.jsonl", &score("12"), &score(value));
         }
         let same = compare(&bad[0].0, &bad[0].0);
         wrong.extend(same.clean(&format!("{what}, the same in both")));
@@ -1629,7 +1606,7 @@ fn a_row_that_cannot_be_read_is_changed_and_hides_no_other() {
                 let mut lines = text.lines().filter(|l| l.contains("[fail]"));
                 lines.find(|l| l.contains(word) && names_number(l, n))
             };
-            let row = failed(class, slot).unwrap_or("");
+            let row = failed("actions", full).unwrap_or("");
             let unread = row.contains("read") || row.contains("parse");
             let result = text.lines().next_back().unwrap_or("");
             let unsaid = [
@@ -1648,7 +1625,7 @@ fn a_row_that_cannot_be_read_is_changed_and_hides_no_other() {
             wrong.extend(compared.verdict(&format!("{what}, in {side}"), 1, unsaid));
         }
     }
-    assert_all_hold(&wrong, 12);
+    assert_all_hold(&wrong, 9);
 }
 
 // ── What Pylae does to an action after writing it ──────────────────────────
@@ -2301,11 +2278,14 @@ fn either_export_that_is_not_intact_exits_1() {
 }
 
 /// **Guarantee:** an export that cannot be read exits 2, whichever of the two
-/// it is: no such folder, a name that is not Unicode, a file for a folder, or
-/// a row that repeats a member name (spec §9), which has two readings.
+/// it is: no such folder, a name that is not Unicode, a file for a folder, a
+/// row that repeats a member name (spec §9), which has two readings, or a row
+/// that is a list and not an object. The error names the file and the line of
+/// the row.
 ///
 /// **Kill mutations:** read the earlier export with a reader that takes what
-/// the verifier refuses; take one that cannot be read for an empty one.
+/// the verifier refuses; take one that cannot be read for an empty one; count
+/// the row as changed; leave out where it is.
 #[test]
 fn either_export_that_cannot_be_read_exits_2() {
     let nowhere = unique("nowhere");
@@ -2313,6 +2293,13 @@ fn either_export_that_cannot_be_read_exits_2() {
     let repeated = Folder::copy_of(CONFORMANCE, "repeated");
     let twice = "{\"model_id\":\"one\",\"id\":";
     repeated.edit("actions.jsonl", "{\"id\":", twice);
+    // What the reader declares of an archived configuration, in its order.
+    let listed = Folder::copy_of(CONFORMANCE, "listed");
+    let archive = listed.read("config_archive.jsonl");
+    let line = archive.lines().nth(2).expect("a third row");
+    let row: Value = serde_json::from_str(line).expect("an object");
+    let values = json!([row["content_hash"], row["kind"], row["content"]]);
+    listed.edit("config_archive.jsonl", line, &values.to_string());
     #[cfg(windows)]
     let not_unicode: OsString =
         std::os::windows::ffi::OsStringExt::from_wide(&[u16::from(b'b'), 0xD800]);
@@ -2322,20 +2309,24 @@ fn either_export_that_cannot_be_read_exits_2() {
     let good = Path::new(CONFORMANCE);
     let mut wrong = Vec::new();
     wrong.extend(compare(good, good).clean("control: both read"));
-    for (what, bad) in [
-        ("no such folder", nowhere.as_path()),
-        ("a name that is not Unicode", Path::new(&not_unicode)),
-        ("a file", file.as_path()),
-        ("a repeated member name", repeated.0.as_path()),
+    let (repeat, list) = (repeated.0.as_path(), listed.0.as_path());
+    for (what, bad, place) in [
+        ("no such folder", nowhere.as_path(), ["", ""]),
+        ("no Unicode name", Path::new(&not_unicode), ["", ""]),
+        ("a file", file.as_path(), ["", ""]),
+        ("a repeated name", repeat, ["actions.jsonl", "line 1"]),
+        ("a list", list, ["config_archive.jsonl", "line 3"]),
     ] {
         for (side, earlier, later) in [("the earlier", bad, good), ("the later", good, bad)] {
-            let code = compare(earlier, later).held.code;
+            let Ran { code, stderr, .. } = compare(earlier, later).held;
             if code != 2 {
                 wrong.push(format!("{side}, {what}: exit {code}, not 2"));
+            } else if !place.iter().all(|word| stderr.contains(word)) {
+                wrong.push(format!("{side}, {what}: not {place:?}: {stderr}"));
             }
         }
     }
-    assert_all_hold(&wrong, 9);
+    assert_all_hold(&wrong, 11);
 }
 
 // ── The option ─────────────────────────────────────────────────────────────

@@ -276,7 +276,7 @@ impl Held<'_> {
 
     /// The columns of a row, or its text when it cannot be read: it holds a
     /// number no double does, a lone surrogate or more nesting than the parser
-    /// follows, or it is no object.
+    /// follows.
     fn read<'a>(&mut self, row: &Row<'a>) -> Result<Columns, &'a str> {
         let columns = serde_json::Deserializer::from_str(row.line).deserialize_map(self);
         columns.map_err(|_| row.line)

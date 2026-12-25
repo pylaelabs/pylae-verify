@@ -1,11 +1,13 @@
 //! One reading per byte (spec §9): a bundle in which a JSON object repeats a
 //! member name is refused with exit code 2, naming the file and the line,
-//! whichever file or embedded document the object is in, at any depth.
+//! whichever file or embedded document the object is in, at any depth. So is a
+//! bundle with a list for a row of a `.jsonl` file, for the document of a
+//! `.json` one or for an entry of the manifest's `files`.
 //!
 //! Each bundle is a copy of a fixture with one edit and its manifest rebuilt.
-//! The same edit without the repeat is run beside it, so the repeat is the
-//! only thing that can have refused the bundle. These tests run the built
-//! binary.
+//! The same edit without the repeat, or without the list, is run beside it, so
+//! that is the only thing that can have refused the bundle. These tests run the
+//! built binary.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -631,6 +633,70 @@ fn text_that_looks_like_json_with_a_repeat_is_not_read_as_json() {
     b.run().exits(0);
 }
 
+// ── An object, and not a list of its values ────────────────────────────────
+
+/// The fields the reader declares of the object each of [`JSON_FILES`] names,
+/// in its order: the list of their values is the one that a reader of fields by
+/// position takes for the object.
+const DECLARED: [&str; 8] = [
+    "files tool_version",
+    "stored_seed_fingerprint instance_id last_sealed_version tool_version",
+    "id chain_version agent_id method tool_name request_params request_params_raw_hash decision \
+     decision_source policy_id server_id timestamp snapshot_hash request_params_truncated \
+     request_params_original_size redacted_marker_hash chain_hash response_chain_version \
+     response_raw_hash response_truncated response_original_size response_chain_timestamp \
+     response_chain_hash response_summary evaluation_trace pii_detected metadata resource_uri \
+     prompt_name security_flags response_hash",
+    "block_number merkle_root prev_block_merkle actions_count first_chain_version \
+     last_chain_version last_chain_hash",
+    "content_hash kind content",
+    "id target_action_id actor reason timestamp chain_version tombstone_hash \
+     original_params_hash chain_hash",
+    "id event_type timestamp details chain_version chain_hash event_uid signature",
+    "action_id chain_version security_posture cost_ceiling agent_profile_id active_policy_ids \
+     active_contract_id damage_estimate snapshot_hash created_at",
+];
+
+fn listed(object: &Value, fields: &str) -> Value {
+    fields.split(' ').map(|f| object[f].clone()).collect()
+}
+
+#[test]
+fn a_list_for_a_row_a_document_or_an_entry_of_files_refuses_the_bundle() {
+    let mut ran = Vec::new();
+    for ((file, sample, line), fields) in JSON_FILES.into_iter().zip(DECLARED) {
+        // Below a blank line, with space around it.
+        let with = |edit: &dyn Fn(&str) -> String| {
+            let b = Edited::of(sample);
+            b.edit_line(file, line, |row| format!("\n\t {}\t ", edit(row)));
+            b.run()
+        };
+        with(&|row| appended(row, r#""note":1e400"#)).exits(0);
+        let list = with(&|row| listed(&parsed(row), fields).to_string());
+        ran.push((file, file, line + 1, list));
+    }
+    let b = Edited::of(CONFORMANCE);
+    b.edit_line("MANIFEST.json", 1, |text| {
+        let mut manifest = parsed(text);
+        let files = manifest["files"].as_array_mut().expect("files");
+        let entry = files.last_mut().expect("an entry");
+        *entry = listed(entry, "name sha256 bytes");
+        manifest.to_string()
+    });
+    ran.push(("an entry of files", "MANIFEST.json", 1, b.run()));
+
+    let read = ran.iter().filter(|(_, _, _, ran)| ran.code == 0);
+    let read: Vec<_> = read.map(|(what, _, _, _)| *what).collect();
+    assert!(read.is_empty(), "a list was read for the object: {read:?}");
+    for (_, file, line, ran) in ran {
+        if file.ends_with(".jsonl") {
+            ran.refused(file, line);
+        } else {
+            ran.refused_in(file);
+        }
+    }
+}
+
 // ── Bundles that repeat nothing ────────────────────────────────────────────
 
 #[test]
@@ -892,22 +958,29 @@ impl Ran {
         assert_eq!(self.code, code, "{}{}", self.stdout, self.stderr);
     }
 
-    /// Exit code 2, no passing verdict, and an error that names `file` and
-    /// `line`, as `line N` or as `file:N`.
+    /// Exit code 2, no passing verdict, and an error that names `file`.
+    #[track_caller]
+    fn refused_in(&self, file: &str) {
+        let said = format!("{}{}", self.stdout, self.stderr);
+        assert_eq!(self.code, 2, "{file}: {said}");
+        assert!(!said.contains("RESULT: OK"), "{said}");
+        assert!(self.stderr.contains(file), "names {file}: {said}");
+    }
+
+    /// [`Ran::refused_in`], and an error that names `line` too, as `line N` or
+    /// as `file:N`.
     #[track_caller]
     fn refused(&self, file: &str, line: usize) {
-        let said = format!("{}{}", self.stdout, self.stderr);
-        assert_eq!(self.code, 2, "{file} line {line}: {said}");
-        assert!(!said.contains("RESULT: OK"), "{said}");
+        self.refused_in(file);
         let names = |place: &str| {
             self.stderr
                 .match_indices(place)
                 .any(|(at, _)| !self.stderr[at + place.len()..].starts_with(char::is_numeric))
         };
-        assert!(self.stderr.contains(file), "names {file}: {said}");
         assert!(
             names(&format!("line {line}")) || names(&format!("{file}:{line}")),
-            "names line {line} of {file}: {said}"
+            "names line {line} of {file}: {}",
+            self.stderr
         );
     }
 }
