@@ -12,26 +12,38 @@
 //! - 3: no discrepancy, and slots no leaf holds remain at Level 1: gaps
 //!   that leave linkage unproven, or a sealed block whose root is then not
 //!   judged (spec §10).
+//!
+//! With `--earlier`, 1 is also a row of the earlier bundle missing or changed,
+//! or that bundle not intact, and 2 that bundle not read. Its gaps are a note.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use pylae_verify::bundle::Bundle;
+use pylae_verify::bundle::{Bundle, BundleWithText};
+use pylae_verify::compare::{compare, Comparison};
 use pylae_verify::verify::{self, Outcome, Report};
 use pylae_verify::SPEC_VERSION;
 
 fn main() -> ExitCode {
     // `args_os`: a folder name need not be Unicode, and reading it must not
     // stop the verifier.
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let earlier = match take_earlier(&mut args) {
+        Ok(earlier) => earlier,
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            eprint!("{}", usage());
+            return ExitCode::from(2);
+        }
+    };
     let dir = match args.as_slice() {
-        [one] if one == "-h" || one == "--help" => {
+        [one] if earlier.is_none() && (one == "-h" || one == "--help") => {
             print!("{}", usage());
             return ExitCode::SUCCESS;
         }
-        [one] if one == "--version" => {
+        [one] if earlier.is_none() && one == "--version" => {
             println!(
                 "pylae-verify {} (evidence format spec {SPEC_VERSION})",
                 env!("CARGO_PKG_VERSION")
@@ -48,7 +60,7 @@ fn main() -> ExitCode {
         }
         [one] => Path::new(one),
         [dashes, one] if dashes == "--" => Path::new(one),
-        [] => {
+        [] if earlier.is_none() => {
             eprint!("{}", usage());
             return ExitCode::from(2);
         }
@@ -59,22 +71,66 @@ fn main() -> ExitCode {
         }
     };
 
-    let bundle = match Bundle::load(dir) {
-        Ok(b) => b,
+    let outcome = match &earlier {
+        None => verify_alone(dir),
+        Some(earlier) => verify_and_compare(dir, Path::new(earlier)),
+    };
+    match outcome {
+        Ok(Outcome::Ok) => ExitCode::SUCCESS,
+        Ok(Outcome::Failed) => ExitCode::from(1),
+        Ok(Outcome::Gaps) => ExitCode::from(3),
         Err(e) => {
             eprintln!("error: {}", shown(&e));
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-    };
+    }
+}
 
+/// Takes `--earlier` out of `args`, with its value: the argument after it,
+/// whatever that is. From `--` on there are no options.
+fn take_earlier(args: &mut Vec<OsString>) -> Result<Option<OsString>, &'static str> {
+    let mut earlier = None;
+    let mut at = 0;
+    while at < args.len() && args[at] != "--" {
+        if args[at] != "--earlier" {
+            at += 1;
+        } else if earlier.is_some() {
+            return Err("--earlier goes once");
+        } else if at + 1 == args.len() {
+            return Err("--earlier needs the folder of the earlier bundle after it");
+        } else {
+            earlier = args.drain(at..at + 2).nth(1);
+        }
+    }
+    Ok(earlier)
+}
+
+fn verify_alone(dir: &Path) -> Result<Outcome, String> {
+    let bundle = Bundle::load(dir)?;
     let report = verify::verify(&bundle);
     print_report(&bundle, &report);
+    print_result(&report);
+    Ok(report.outcome())
+}
 
-    match report.outcome() {
-        Outcome::Ok => ExitCode::SUCCESS,
-        Outcome::Failed => ExitCode::from(1),
-        Outcome::Gaps => ExitCode::from(3),
-    }
+/// Verifies the bundle, and holds it to an earlier one, which is verified on
+/// its own. Nothing is printed unless both were read.
+fn verify_and_compare(dir: &Path, earlier: &Path) -> Result<Outcome, String> {
+    let bundle = BundleWithText::load(dir)?;
+    let earlier = BundleWithText::load(earlier).map_err(|e| format!("the earlier bundle: {e}"))?;
+    let comparison = compare(&earlier, &bundle);
+    let report = verify::verify(&bundle.bundle);
+    let earlier_report = verify::verify(&earlier.bundle);
+    let failed = !comparison.problems.is_empty() || earlier_report.outcome() == Outcome::Failed;
+    let outcome = if failed {
+        Outcome::Failed
+    } else {
+        report.outcome()
+    };
+    print_report(&bundle.bundle, &report);
+    print_comparison(&earlier, &earlier_report, &comparison);
+    print_result_of_both(outcome, &report, &earlier_report, &comparison);
+    Ok(outcome)
 }
 
 fn usage() -> String {
@@ -84,6 +140,9 @@ fn usage() -> String {
          Usage:\n  \
          pylae-verify <bundle-dir>     verify an exported evidence bundle\n  \
          pylae-verify -- <bundle-dir>  the same, for a folder whose name starts with '-'\n  \
+         pylae-verify --earlier <earlier-bundle-dir> <bundle-dir>\n                                \
+         the same, and whether anything in a bundle exported\n                                \
+         earlier is missing from this one, or changed\n  \
          pylae-verify --version\n  \
          pylae-verify --help\n",
         env!("CARGO_PKG_VERSION")
@@ -257,7 +316,103 @@ fn print_report(b: &Bundle, r: &Report) {
     println!(
         "  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)"
     );
+}
 
+/// What of an earlier bundle is missing from the one verified, or changed.
+fn print_comparison(earlier: &BundleWithText, r: &Report, c: &Comparison) {
+    println!("\nComparison with an earlier bundle:");
+    let dir = earlier.bundle.dir.display().to_string();
+    println!("  earlier bundle: {}", shown(&dir));
+    let mut exported = String::new();
+    if !earlier.bundle.manifest.tool_version.is_empty() {
+        let version = shown(&earlier.bundle.manifest.tool_version);
+        let _ = write!(exported, " by Pylae {version}");
+    }
+    if let Some(at) = &earlier.created_at {
+        let _ = write!(exported, " at {}", shown(at));
+    }
+    if !exported.is_empty() {
+        println!("  exported{exported}");
+    }
+    let sha256 = &earlier.manifest_sha256;
+    println!("  SHA-256 of its MANIFEST.json: {sha256}");
+    let classes: Vec<String> = c.rows.iter().map(|(of, n)| format!("{of} {n}")).collect();
+    println!(
+        "  rows compared: {} ({}), up to slot {}",
+        rows_compared(c),
+        classes.join(", "),
+        c.reach
+    );
+    if r.outcome() == Outcome::Failed {
+        println!(
+            "  [FAIL] the earlier bundle on its own, Level 1: {} discrepancy(ies)",
+            r.discrepancies()
+        );
+    } else {
+        println!("  [ok]   the earlier bundle on its own, Level 1: no discrepancy");
+    }
+    if !r.linkage_gaps.is_empty() || !r.blocks_short_of_a_leaf.is_empty() {
+        println!("  [note] the earlier bundle has slots no leaf holds: nothing is said of those");
+    }
+    if c.problems.is_empty() {
+        println!("  [ok]   none of its rows is missing or changed");
+    }
+    for problem in &c.problems {
+        println!("  [FAIL] {}", shown(problem));
+    }
+    notes(&c.notes);
+    println!("  [note] identity.json and REPORT.md are not compared");
+}
+
+fn rows_compared(c: &Comparison) -> usize {
+    c.rows.iter().map(|(_, count)| count).sum()
+}
+
+/// The result of a bundle held to an earlier one, in one line for the whole.
+/// A failure says what failed: the bundle, the comparison or the earlier one.
+fn print_result_of_both(outcome: Outcome, r: &Report, earlier: &Report, c: &Comparison) {
+    let rows = rows_compared(c);
+    let mut held = format!("none of the {rows} row(s) of the earlier bundle is missing or changed");
+    if c.erased > 0 {
+        let _ = write!(held, "; {} action(s) erased since", c.erased);
+    }
+    println!();
+    match outcome {
+        Outcome::Ok => println!(
+            "RESULT: OK — structural integrity verified ({} leaves, {} blocks), and {held}.",
+            r.leaf_count, r.block_count
+        ),
+        Outcome::Gaps => println!(
+            "RESULT: GAPS — no discrepancy found, and {held}. This bundle has slots no leaf \
+             holds: whether something explains them is a Level 2 question (spec §10)."
+        ),
+        Outcome::Failed => {
+            let mut failed = Vec::new();
+            if r.outcome() == Outcome::Failed {
+                let found = r.discrepancies();
+                failed.push(format!(
+                    "this bundle is not intact: {found} discrepancy(ies)"
+                ));
+            }
+            if !c.problems.is_empty() {
+                failed.push(format!(
+                    "of the {rows} row(s) of the earlier bundle, {} missing and {} changed",
+                    c.missing, c.changed
+                ));
+            }
+            if earlier.outcome() == Outcome::Failed {
+                failed.push(format!(
+                    "the earlier bundle is not intact: {} discrepancy(ies), and anything the \
+                     comparison found may come from it",
+                    earlier.discrepancies()
+                ));
+            }
+            println!("RESULT: FAILED — {}.", failed.join("; "));
+        }
+    }
+}
+
+fn print_result(r: &Report) {
     println!();
     match r.outcome() {
         Outcome::Ok => println!(

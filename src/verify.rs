@@ -447,13 +447,7 @@ pub fn verify(b: &Bundle) -> Report {
     let action_by_id: HashMap<&str, &ActionRow> =
         b.actions.iter().map(|a| (a.id.as_str(), a)).collect();
     for e in &b.erasures {
-        let recomputed = tombstone_hash(
-            &e.target_action_id,
-            &normalize_timestamp(&e.timestamp),
-            &e.actor,
-            &e.reason,
-            &e.original_params_hash,
-        );
+        let recomputed = recomputed_tombstone(e);
         if recomputed != e.tombstone_hash {
             r.tombstone_problems.push(format!(
                 "erasure of {}: tombstone_hash does not recompute",
@@ -808,11 +802,23 @@ pub fn verify(b: &Bundle) -> Report {
     r
 }
 
+/// The tombstone an erasure row's own fields recompute to (spec §6), which is
+/// the one it stores when the row was not altered.
+pub(crate) fn recomputed_tombstone(e: &ErasureRow) -> String {
+    tombstone_hash(
+        &e.target_action_id,
+        &normalize_timestamp(&e.timestamp),
+        &e.actor,
+        &e.reason,
+        &e.original_params_hash,
+    )
+}
+
 /// The columns an erasure clears (spec §6), each with the first producer
 /// version whose erasure clears it. A row an older producer erased can still
 /// carry one: earlier releases cleared five, 0.2.1 the three after them, and
 /// 0.2.5 the stored response's digest, which no preimage consumes.
-const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
+pub(crate) const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
     ("request_params", [0, 0, 0]),
     ("response_summary", [0, 0, 0]),
     ("evaluation_trace", [0, 0, 0]),
@@ -1254,13 +1260,7 @@ fn resolve_params_hash(
         a.redacted_marker_hash.as_deref(),
         era_by_target.get(a.id.as_str()),
     ) {
-        let th = tombstone_hash(
-            &e.target_action_id,
-            &normalize_timestamp(&e.timestamp),
-            &e.actor,
-            &e.reason,
-            &e.original_params_hash,
-        );
+        let th = recomputed_tombstone(e);
         if th == e.tombstone_hash && th == marker {
             return a
                 .request_params_raw_hash
@@ -1291,7 +1291,7 @@ fn runs_without_leaf(held: &[i64], first: i64, last: i64) -> Vec<(i64, i64)> {
 }
 
 /// `[(3, 5), (9, 9)]` → `"3–5, 9"`.
-fn format_runs(runs: &[(i64, i64)]) -> String {
+pub(crate) fn format_runs(runs: &[(i64, i64)]) -> String {
     runs.iter()
         .map(|(from, to)| {
             if from == to {

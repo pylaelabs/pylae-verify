@@ -23,7 +23,7 @@ What this build does with input it was not written for:
 
 | Input | Behaviour | Source |
 |---|---|---|
-| A field it does not know, on any line | ignored; a name repeated in its object, or in any object inside it, leaves the bundle unreadable, exit 2 | spec §9 |
+| A field it does not know, on any line | ignored, and with `--earlier` named only when the row differs, not compared; a name repeated in its object, or in any object inside it, leaves the bundle unreadable, exit 2 | spec §9 |
 | An `event_type` whose payload it does not interpret | hashed as part of the leaf, not interpreted | spec §9, `events.jsonl` |
 | A `config_archive.jsonl` row of unknown `kind` | reported as a note (`unknown config kind`), not a failure; a name repeated in an object of its `content`, when that is JSON, leaves the bundle unreadable, exit 2 | `src/verify.rs`, spec §9 |
 | A leaf produced under a domain separator other than the one in §3 | leaf recomputation fails; the bundle is reported **not intact** | spec §11 |
@@ -70,13 +70,18 @@ newer construction from a tampered one. Both fail.
   them, or a sealed block whose root is then not judged (spec §10). In 0.2.0, `3`
   arrived (a bundle whose only problem is gaps exited `1` before it), `--help` and `-h`
   moved from `2` to `0`, and a second argument, ignored before, became a usage error;
+- the option `--earlier <earlier-bundle-dir>`: its name, the value it takes, and what the
+  exit codes say with it — `1` also when a row of the earlier bundle is missing or changed,
+  or that bundle is not intact, `2` also when it could not be read, and `3` of the later
+  bundle alone;
 - the spec versions it implements.
 
 The human-readable report text is **not** a stable interface; scripts should read the exit
 code.
 
 - **Patch** — fixes that change no verdict on a conformant bundle.
-- **Minor** — support for a new minor spec version, or new checks that report notes only.
+- **Minor** — support for a new minor spec version, new checks that report notes only, or a
+  new option: a run that does not use it keeps its verdict and its exit code.
 - **Major** — dropping support for any spec version or construction version, or a change to
   the exit codes.
 

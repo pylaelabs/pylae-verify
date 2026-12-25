@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod canonical;
 pub mod chain;
+pub mod compare;
 pub mod verify;
 
 /// The version of `docs/EVIDENCE-FORMAT.md` this build implements. A test

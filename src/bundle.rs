@@ -224,6 +224,26 @@ pub struct Bundle {
     covered: Vec<(&'static str, Option<(String, u64)>)>,
 }
 
+/// A bundle and what it was read from, which comparing it with another one
+/// needs ([`crate::compare`]).
+pub struct BundleWithText {
+    pub bundle: Bundle,
+    /// The SHA-256 of `MANIFEST.json` as it was read. The manifest covers
+    /// every other file, so this hash alone tells one export from any other.
+    pub manifest_sha256: String,
+    /// The manifest's `created_at`, `None` when it holds no such string.
+    pub created_at: Option<String>,
+    texts: Vec<(&'static str, String)>,
+}
+
+/// What [`Bundle::load`] lets go of and [`BundleWithText::load`] keeps: the
+/// bytes of `MANIFEST.json` and the text of each `.jsonl` file.
+#[derive(Default)]
+struct Kept {
+    manifest: Vec<u8>,
+    texts: Vec<(&'static str, String)>,
+}
+
 /// Whether one file of the bundle, by a name spec §9 lists, is present, read
 /// without following a link (`symlink_metadata`): `false` when absent. A link
 /// of any kind, a folder, a device or a FIFO is refused, unopened, and the
@@ -385,32 +405,41 @@ fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) ->
 /// Parse a JSONL file into typed rows. An absent file is treated as empty
 /// (the exporter always writes the file, possibly zero-length); the manifest
 /// check reports a required one that is missing. `embedded` finds a name
-/// repeated in a document the row carries as a string.
+/// repeated in a document the row carries as a string. The text goes to
+/// `kept` when there is one.
 fn parse_jsonl<T: for<'de> Deserialize<'de>>(
-    name: &str,
-    bytes: Option<&[u8]>,
+    name: &'static str,
+    bytes: Option<Vec<u8>>,
+    kept: &mut Option<&mut Kept>,
     embedded: impl Fn(&T) -> Option<Repeat>,
 ) -> Result<Vec<T>, String> {
     let Some(bytes) = bytes else {
         return Ok(Vec::new());
     };
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("{name}: not UTF-8: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("{name}: not UTF-8: {e}"))?;
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    for (number, line) in rows_of(&text) {
         if let Some(repeat) = repeated_name(line.as_bytes()) {
-            return Err(malformed(name, i + 1, "an object", &repeat));
+            return Err(malformed(name, number, "an object", &repeat));
         }
-        let row = serde_json::from_str(line).map_err(|e| format!("{name} line {}: {e}", i + 1))?;
+        let row = serde_json::from_str(line).map_err(|e| format!("{name} line {number}: {e}"))?;
         if let Some(repeat) = embedded(&row) {
             let object = "an object of the document in its content";
-            return Err(malformed(name, i + 1, object, &repeat));
+            return Err(malformed(name, number, object, &repeat));
         }
         out.push(row);
     }
+    if let Some(kept) = kept {
+        kept.texts.push((name, text));
+    }
     Ok(out)
+}
+
+/// The rows of a JSONL text: every line that is not blank, with its number.
+fn rows_of(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    (1..)
+        .zip(text.lines())
+        .filter(|(_, line)| !line.trim().is_empty())
 }
 
 /// Files `pylae chain export` always writes (spec §9), other than
@@ -457,12 +486,16 @@ impl Bundle {
     /// spec §9 lists, that is a link or not a regular file (spec §9.1). Each
     /// file is read once.
     pub fn load(dir: &Path) -> Result<Self, String> {
+        Self::load_keeping(dir, None)
+    }
+
+    fn load_keeping(dir: &Path, mut kept: Option<&mut Kept>) -> Result<Self, String> {
         check_bundle_folder(dir)?;
         // Every file spec §9 lists is typed before any is opened, so a link
         // leaves the bundle unreadable whichever file it is, `REPORT.md`
         // included. Then each is read, hashed and parsed in turn, and its
-        // bytes are let go before the next is read: the bundle is never held
-        // twice in memory.
+        // bytes are let go before the next is read, unless `kept` takes them:
+        // without it the bundle is never held twice in memory.
         for name in ["MANIFEST.json"]
             .into_iter()
             .chain(REQUIRED_FILES)
@@ -479,31 +512,33 @@ impl Bundle {
             ));
             Ok(bytes)
         };
-        let manifest = parse_json(
-            "MANIFEST.json",
-            read_bundle_file(dir, "MANIFEST.json")?.as_deref(),
-        )?;
+        let manifest_bytes = read_bundle_file(dir, "MANIFEST.json")?;
+        let manifest = parse_json("MANIFEST.json", manifest_bytes.as_deref())?;
+        if let Some(kept) = &mut kept {
+            kept.manifest = manifest_bytes.unwrap_or_default();
+        }
         let identity = parse_json("identity.json", read("identity.json")?.as_deref())?;
-        let actions = parse_jsonl("actions.jsonl", read("actions.jsonl")?.as_deref(), |_| None)?;
-        let erasures = parse_jsonl("erasures.jsonl", read("erasures.jsonl")?.as_deref(), |_| {
-            None
-        })?;
-        let events = parse_jsonl("events.jsonl", read("events.jsonl")?.as_deref(), |_| None)?;
-        let blocks = parse_jsonl("blocks.jsonl", read("blocks.jsonl")?.as_deref(), |_| None)?;
+        let bytes = read("actions.jsonl")?;
+        let actions = parse_jsonl("actions.jsonl", bytes, &mut kept, |_| None)?;
+        let bytes = read("erasures.jsonl")?;
+        let erasures = parse_jsonl("erasures.jsonl", bytes, &mut kept, |_| None)?;
+        let bytes = read("events.jsonl")?;
+        let events = parse_jsonl("events.jsonl", bytes, &mut kept, |_| None)?;
+        let bytes = read("blocks.jsonl")?;
+        let blocks = parse_jsonl("blocks.jsonl", bytes, &mut kept, |_| None)?;
+        let bytes = read("config_archive.jsonl")?;
         let configs = parse_jsonl(
             "config_archive.jsonl",
-            read("config_archive.jsonl")?.as_deref(),
+            bytes,
+            &mut kept,
             repeated_name_in_content,
         )?;
         // Absent on bundles exported before the file existed. Those carry no
         // `snapshot_hash` either, so the empty vec is the truthful reading; a
         // bundle that DOES commit to a snapshot and ships no row is caught by
         // the verifier, not here.
-        let snapshots = parse_jsonl(
-            "snapshots.jsonl",
-            read("snapshots.jsonl")?.as_deref(),
-            |_| None,
-        )?;
+        let bytes = read("snapshots.jsonl")?;
+        let snapshots = parse_jsonl("snapshots.jsonl", bytes, &mut kept, |_| None)?;
         // Not parsed: only its bytes are held to the manifest.
         read("REPORT.md")?;
         Ok(Self {
@@ -590,5 +625,34 @@ impl Bundle {
             }
         }
         problems
+    }
+}
+
+impl BundleWithText {
+    /// [`Bundle::load`], keeping what the bundle is read from. Each file is
+    /// read once.
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Dated {
+            created_at: Option<String>,
+        }
+        let mut kept = Kept::default();
+        let bundle = Bundle::load_keeping(dir, Some(&mut kept))?;
+        // Read apart from the manifest's own fields, so that a date of
+        // another type does not make a bundle unreadable here alone.
+        let dated: Option<Dated> = serde_json::from_slice(&kept.manifest).ok();
+        Ok(Self {
+            bundle,
+            manifest_sha256: sha256_hex(&kept.manifest),
+            created_at: dated.and_then(|d| d.created_at),
+            texts: kept.texts,
+        })
+    }
+
+    /// The rows of a `.jsonl` file as text, in the order of the bundle's typed
+    /// rows. An absent file has none.
+    pub(crate) fn rows(&self, name: &str) -> impl Iterator<Item = &str> {
+        let text = self.texts.iter().find(|(n, _)| *n == name);
+        rows_of(text.map_or("", |(_, text)| text)).map(|(_, line)| line)
     }
 }
