@@ -373,6 +373,9 @@ fn rows_compared(c: &Comparison) -> usize {
 fn print_result_of_both(outcome: Outcome, r: &Report, earlier: &Report, c: &Comparison) {
     let rows = rows_compared(c);
     let mut held = format!("none of the {rows} row(s) of the earlier bundle is missing or changed");
+    if c.written > 0 {
+        let _ = write!(held, "; {} action(s) written to since, as noted", c.written);
+    }
     if c.erased > 0 {
         let _ = write!(held, "; {} action(s) erased since", c.erased);
     }

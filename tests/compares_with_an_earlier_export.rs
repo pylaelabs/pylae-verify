@@ -1436,10 +1436,11 @@ fn a_row_that_is_gone_is_found_whatever_was_rebuilt_over_it() {
 
 /// **Guarantee:** what is missing or changed is placed by its runs of slots:
 /// a run is given by its ends and not slot by slot, and a slot between two
-/// runs, which nothing happened to, is not named.
+/// runs, which nothing happened to, is not named. The result counts the rows
+/// missing as missing, and the changed as changed.
 ///
 /// **Kill mutations:** list every slot; give the first and the last as one
-/// run.
+/// run; take one count for the other in the result.
 #[test]
 fn what_is_missing_or_changed_is_placed_by_its_runs_of_slots() {
     // Neither export holds a number of rows that reads as one of these slots.
@@ -1455,9 +1456,9 @@ fn what_is_missing_or_changed_is_placed_by_its_runs_of_slots() {
         edited.row("actions", "chain_version", slot)["model_id"] = json!("another-model");
     }
     let mut wrong = Vec::new();
-    for (what, later) in [
-        ("twenty actions gone", gone),
-        ("a column of twenty", edited),
+    for (what, later, count) in [
+        ("twenty actions gone", gone, "20 missing"),
+        ("a column of twenty", edited, "20 changed"),
     ] {
         let compared = exports(&d, &later);
         let text = compared.lines();
@@ -1472,6 +1473,9 @@ fn what_is_missing_or_changed_is_placed_by_its_runs_of_slots() {
             if runs(&text).contains(&(slot, slot)) {
                 unplaced.push(format!("slot {slot} is named apart from its run"));
             }
+        }
+        if !text.lines().last().is_some_and(|l| l.contains(count)) {
+            unplaced.push(format!("the result does not say {count}"));
         }
         wrong.extend(compared.verdict(what, 1, unplaced));
     }
@@ -1652,8 +1656,13 @@ fn standing(row: &Value) -> bool {
     row["redacted_at"].is_null() && !row["chain_version"].is_null()
 }
 
+/// Only a call that was let through reaches a server.
+fn let_through(row: &Value) -> bool {
+    standing(row) && row["decision"] == "allow"
+}
+
 fn in_progress(row: &Value) -> bool {
-    standing(row) && RESPONSE.iter().all(|column| row[*column].is_null())
+    let_through(row) && RESPONSE.iter().all(|column| row[*column].is_null())
 }
 
 fn cost_reserved(row: &Value) -> bool {
@@ -1680,7 +1689,7 @@ impl Deployment {
 type Step = fn(&mut Deployment, &mut Dice);
 
 /// All a deployment does between two exports.
-const STEPS: [(&str, Step); 16] = [
+const STEPS: [(&str, Step); 17] = [
     ("a call", |d, _| {
         d.call();
     }),
@@ -1704,18 +1713,25 @@ const STEPS: [(&str, Step); 16] = [
         d.respond(&id);
         d.erase(&id, "dpo-prod", "subject_request: Art.17");
     }),
+    ("the response to a call erased in progress", |d, dice| {
+        let id = d.pick(dice, in_progress, Deployment::call);
+        d.erase(&id, "dpo-prod", "subject_request: Art.17");
+        // Neither what it says nor a leaf of it is kept: its times are.
+        d.action(&id)["latency_us"] = json!(200);
+        d.action(&id)["upstream_latency_us"] = json!(100);
+    }),
     ("a response with no action leaf", |d, _| d.response_only()),
     ("a reserved cost settled", |d, dice| {
         let id = d.pick(dice, cost_reserved, Deployment::reserved_call);
         d.settle(&id);
     }),
     ("a type of personal data found", |d, dice| {
-        let id = d.pick(dice, standing, Deployment::call);
+        let id = d.pick(dice, let_through, Deployment::call);
         let pii_type = format!("type_{}", d.last());
         d.detect(&id, &pii_type);
     }),
     ("a security mark added", |d, dice| {
-        let id = d.pick(dice, standing, Deployment::call);
+        let id = d.pick(dice, let_through, Deployment::call);
         let mark = format!("mark_{}", d.last());
         d.action(&id)["security_flags"][mark] = json!("raised");
     }),
@@ -1781,15 +1797,19 @@ fn whatever_pylae_does_between_two_exports_is_no_change() {
     assert_all_hold(&wrong, cases.len());
 }
 
-/// **Guarantee:** what is admitted is that and nothing beside it. A response
-/// already written gets no leaf later; a cost nobody reserved is not settled;
-/// a row emptied with no erasure is a change, though it bears the marks of the
-/// erasure of another, and so is one emptied of more than an erasure clears, or
-/// marked otherwise than its erasure says; and what an erasure clears gets no
-/// other value, with it or later.
+/// **Guarantee:** what is admitted is that and nothing beside it. A call that
+/// was not let through gets no response later, and no type or mark; a response
+/// already written gets no leaf later, and one that held nothing gets no
+/// words; a cost nobody reserved is not settled, and one settled is not
+/// settled again; a row emptied with no erasure is a change, though it bears
+/// the marks of the erasure of another, and so is one emptied of more than an
+/// erasure clears, or marked otherwise than its erasure says; and what an
+/// erasure clears gets no other value, with it or later.
 ///
-/// **Kill mutations:** admit a response over one already written; admit any
-/// settlement; take an emptied row for an erased one; take the erasure of any
+/// **Kill mutations:** admit any of it of a call that was blocked, or held for
+/// approval; admit a response over one already written, or look at its hash
+/// alone; admit any settlement, or a second one of a cost that stays an
+/// estimate; take an emptied row for an erased one; take the erasure of any
 /// action for that of this one; pass a whole row because it was erased; read
 /// the marks apart from the erasure's row; let an erased row gain marks.
 #[test]
@@ -1803,6 +1823,34 @@ fn what_is_admitted_is_that_and_nothing_beside_it() {
     let slots = [d.slot(&g.unstamped), later.last()];
     let what = "a leaf for a response already written";
     cases.push(Case::new(what, later, &["response_raw_hash"], &slots));
+
+    for decision in ["block", "escalate"] {
+        let mut rows = d.of("actions").iter();
+        let row = rows.find(|r| r["decision"] == decision && r["pii_detected"].is_null());
+        let id = text(row.expect("one of the demo's"), "id");
+        let slots = [d.slot(&id)];
+        let mut answered = d.clone();
+        answered.write_response(&id);
+        let what = format!("a response to a call: {decision}");
+        let named = ["response_summary", "latency_us"];
+        cases.push(Case::new(what, answered.clone(), &named, &slots));
+        answered.stamp_response(&id);
+        let what = format!("a response to a call, with its leaf: {decision}");
+        cases.push(Case::new(
+            what,
+            answered,
+            &["response_chain_version"],
+            &slots,
+        ));
+        let mut typed = d.clone();
+        typed.detect(&id, "email");
+        let what = format!("a type found in a call: {decision}");
+        cases.push(Case::new(what, typed, &["pii_detected"], &slots));
+        let mut marked = d.clone();
+        marked.action(&id)["security_flags"]["reviewed"] = json!(true);
+        let what = format!("a mark on a call: {decision}");
+        cases.push(Case::new(what, marked, &["security_flags"], &slots));
+    }
 
     let mut later = d.clone();
     later.settle(&g.bare);
@@ -1870,6 +1918,13 @@ fn what_is_admitted_is_that_and_nothing_beside_it() {
             "erased before",
             d,
             &g.erased,
+            "response_hash",
+            json!("ab".repeat(32)),
+        ),
+        (
+            "erased before",
+            d,
+            &g.erased,
             "resource_uri",
             json!("res://a"),
         ),
@@ -1889,15 +1944,44 @@ fn what_is_admitted_is_that_and_nothing_beside_it() {
     }
 
     all_are_found(d, &cases);
+
+    // A cost the server did not tell is settled as the estimate it was, and an
+    // answer that held nothing leaves its size and its times.
+    let mut before = d.clone();
+    before.settle(&g.reserved);
+    before.action(&g.reserved)["cost_estimated"] = json!(true);
+    let silent = before.call();
+    for (column, value) in [
+        ("response_size_bytes", 36),
+        ("latency_us", 200),
+        ("upstream_latency_us", 100),
+    ] {
+        before.action(&silent)[column] = json!(value);
+    }
+    let mut settled = before.clone();
+    settled.action(&g.reserved)["cost_microcents"] = json!(9);
+    settled.action(&g.reserved)["cost_settled_at"] = json!(at(601));
+    let mut worded = before.clone();
+    worded.write_response(&silent);
+    let costs = ["cost_microcents", "cost_settled_at"];
+    let words = ["response_summary", "response_hash"];
+    let slots = [&g.reserved, &silent].map(|id| before.slot(id));
+    let cases = [
+        Case::new("a cost settled again", settled, &costs, &slots[..1]),
+        Case::new("words for an answer with none", worded, &words, &slots[1..]),
+    ];
+    all_are_found(&before, &cases);
 }
 
 /// **Guarantee:** what is admitted is said: how many actions received their
 /// response since the earlier export, how many had their cost settled, how
-/// many gained types or marks and how many were erased, and the slots of all
-/// of them.
+/// many gained types or marks and how many were erased, each called what it
+/// is, and the slots of all of them. The result counts the erased, and the
+/// others, each action once.
 ///
-/// **Kill mutations:** pass any of the four in silence; count the erasures the
-/// earlier export already held.
+/// **Kill mutations:** pass any of the four in silence; give one the name of
+/// another; count the erasures the earlier export already held; leave either
+/// count out of the result.
 #[test]
 fn what_pylae_did_since_is_counted_and_placed() {
     let mut d = Deployment::load(DEMO);
@@ -1905,11 +1989,11 @@ fn what_pylae_did_since_is_counted_and_placed() {
     let earlier = d.clone();
     let mut groups = Vec::new();
     let mut from = 0;
-    for (what, count) in [
-        ("received their response", 16),
-        ("had their cost settled", 17),
-        ("gained types and marks", 18),
-        ("were erased", 19),
+    for (what, count, called) in [
+        ("received their response", 16, "response"),
+        ("had their cost settled", 17, "cost"),
+        ("gained types and marks", 18, "flags"),
+        ("were erased", 19, "erased"),
     ] {
         let mut slots = Vec::new();
         for id in &calls[from..from + count] {
@@ -1929,16 +2013,18 @@ fn what_pylae_did_since_is_counted_and_placed() {
             let own = d.slot(id);
             slots.push([own, if d.last() > before { d.last() } else { own }]);
         }
-        groups.push((what, count, slots));
+        groups.push((what, count, called, slots));
         from += count;
     }
 
     let compared = exports(&earlier, &d);
     let text = compared.lines();
     let mut unsaid = Vec::new();
-    for (what, count, slots) in groups {
+    let counted = |line: &str, count: i64| runs(line).contains(&(count, count));
+    for (what, count, called, slots) in groups {
         let count = i64::try_from(count).expect("a count");
-        if !runs(&text).contains(&(count, count)) {
+        let mut notes = text.lines().filter(|l| !l.starts_with("RESULT"));
+        if !notes.any(|l| counted(l, count) && names_word(l, called)) {
             unsaid.push(format!(
                 "{count} actions {what}, and it does not say how many"
             ));
@@ -1951,6 +2037,13 @@ fn what_pylae_did_since_is_counted_and_placed() {
             unsaid.push(format!(
                 "{count} actions {what}, and it does not place {lost:?}"
             ));
+        }
+    }
+    // The first 51 were answered, settled or marked, and the other 19 erased.
+    let result = text.lines().last().unwrap_or("");
+    for count in [16 + 17 + 18, 19] {
+        if !counted(result, count) {
+            unsaid.push(format!("the result does not count {count}: {result}"));
         }
     }
     let wrong: Vec<String> = compared
@@ -2177,11 +2270,13 @@ fn gaps_exit_3_only_when_nothing_is_missing() {
 /// earlier reaches a higher slot, whatever leaf is there: it names both slots.
 /// No leaf of the earlier is in the bundle: they are of two deployments, or the
 /// chain was rebuilt from its first leaf. It says neither of two that reach the
-/// same slot, or that share a leaf.
+/// same slot, or that share a leaf; nor the second of a bundle with no leaf,
+/// which shows no chain.
 ///
 /// **Kill mutations:** count the leaves of one file alone; say it of two that
 /// reach the same slot; say it when a leaf is missing, and not all of them;
-/// place the blocks by their order in the file.
+/// say it of a bundle that holds none; place the blocks by their order in the
+/// file.
 #[test]
 fn the_report_says_when_the_two_may_not_be_the_ones_meant() {
     let d = grown().d;
@@ -2208,8 +2303,11 @@ fn the_report_says_when_the_two_may_not_be_the_ones_meant() {
         compare(Path::new(DEMO), &later.export("later").0)
     };
     let other = compare(Path::new(DEMO), Path::new(CONFORMANCE));
+    let none = Deployment::load(CONFORMANCE).cut(0).export("later");
+    let none = compare(Path::new(CONFORMANCE), &none.0);
     for (what, compared, says) in [
         ("another deployment", other, true),
+        ("no leaf at all", none, false),
         ("rebuilt from the first leaf", rebuilt_from(1), true),
         ("rebuilt from the second leaf", rebuilt_from(2), false),
     ] {
@@ -2229,15 +2327,16 @@ fn the_report_says_when_the_two_may_not_be_the_ones_meant() {
         }
         wrong.extend(compared.verdict(what, 1, found));
     }
-    assert_all_hold(&wrong, 7);
+    assert_all_hold(&wrong, 8);
 }
 
 /// **Guarantee:** an export that is not intact exits 1, whichever of the two
 /// it is, with nothing missing and nothing changed between them; and when it
-/// is the earlier one, a line says that the earlier one is not.
+/// is the earlier one, a line says that the earlier one is not, and none that
+/// it is.
 ///
 /// **Kill mutations:** hold the bundle to an export that was not verified; say
-/// that the wrong one is not intact.
+/// that the wrong one is not intact; give the earlier one an `[ok]`.
 #[test]
 fn either_export_that_is_not_intact_exits_1() {
     // Its REPORT.md is not the one its manifest lists: every row is the same.
@@ -2259,8 +2358,15 @@ fn either_export_that_is_not_intact_exits_1() {
         let not_intact = ["not intact", "not verify", "fail", "discrepanc"];
         earlier && not_intact.iter().any(|said| lower.contains(said))
     });
-    let unsaid = (!said).then(|| "no line says that it is the earlier one".to_string());
-    wrong.extend(compared.verdict("the earlier not intact", 1, unsaid.into_iter().collect()));
+    let mut unsaid = Vec::new();
+    if !said {
+        unsaid.push("no line says that it is the earlier one".to_string());
+    }
+    let mut good = compared.held.stdout.lines().filter(|l| l.contains("[ok]"));
+    if let Some(line) = good.find(|l| l.contains("earlier")) {
+        unsaid.push(format!("a line says that it is intact: {line}"));
+    }
+    wrong.extend(compared.verdict("the earlier not intact", 1, unsaid));
 
     let ran = compare(fixture, &later.0);
     assert_eq!(

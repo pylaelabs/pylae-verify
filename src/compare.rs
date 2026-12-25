@@ -105,7 +105,8 @@ const ERASED: &str = "erased since";
 #[rustfmt::skip]
 const MARKERS: [&str; 4] = ["redacted_marker_hash", "redacted_at", "redacted_actor", "redacted_reason"];
 
-/// The response: it fills twelve columns in one write.
+/// The response to a call that was let through: it fills twelve columns in one
+/// write.
 const ANSWERED: &str = "response received since";
 #[rustfmt::skip]
 const RESPONSE: [&str; 12] = [
@@ -118,8 +119,8 @@ const RESPONSE: [&str; 12] = [
 const SETTLED: &str = "reserved cost settled since";
 const COST: [&str; 3] = ["cost_microcents", "cost_estimated", "cost_settled_at"];
 
-/// What a scan finds, merged into these: the merge takes nothing away, and may
-/// add nothing.
+/// What is found once a call was let through, merged into these: the merge
+/// takes nothing away, and may add nothing.
 const FLAGGED: &str = "PII types or security flags merged since";
 const FLAGS: [&str; 2] = ["pii_detected", "security_flags"];
 
@@ -132,16 +133,18 @@ fn later_write(column: &str, a: &Columns, b: &Columns, erased: bool) -> Option<&
     let marker = MARKERS.contains(&column);
     let reserved =
         a.get("cost_estimated") == Some(&Value::Bool(true)) && unset(&["cost_settled_at"]);
+    // No other call reaches a server, so nothing comes back for one.
+    let sent = a.get("decision").and_then(Value::as_str) == Some("allow");
     if clearable && !unset(&MARKERS) {
         // Erased already in the earlier bundle: it stays as it was left.
         None
     } else if erased && (marker || (clearable && !b.contains_key(column))) {
         Some(ERASED)
-    } else if RESPONSE.contains(&column) && unset(&RESPONSE) {
+    } else if sent && RESPONSE.contains(&column) && unset(&RESPONSE) {
         Some(ANSWERED)
     } else if COST.contains(&column) && reserved && b.contains_key("cost_settled_at") {
         Some(SETTLED)
-    } else if FLAGS.contains(&column) && only_adds(a.get(column), b.get(column)) {
+    } else if sent && FLAGS.contains(&column) && only_adds(a.get(column), b.get(column)) {
         Some(FLAGGED)
     } else {
         None
@@ -339,9 +342,11 @@ pub struct Comparison {
     pub rows: Vec<(&'static str, usize)>,
     /// The highest slot a leaf of it holds, 0 with none.
     pub reach: i64,
-    /// How many of its rows are missing, or changed, or actions erased since.
+    /// How many of its rows are missing, or changed, and how many of its
+    /// actions were written to since, or erased: one erased is not in both.
     pub missing: usize,
     pub changed: usize,
+    pub written: usize,
     pub erased: usize,
     /// One line for the rows missing from a class, one for a column changed,
     /// one for the rows changed that cannot be read.
@@ -354,6 +359,8 @@ pub struct Comparison {
 impl Comparison {
     fn add(&mut self, file: &RowFile, places: &[Place], found: &Findings) {
         let mut changed: BTreeSet<&usize> = BTreeSet::new();
+        let mut written: BTreeSet<&usize> = BTreeSet::new();
+        let mut erased: BTreeSet<&usize> = BTreeSet::new();
         for (finding, ats) in found {
             let count = ats.len();
             let (lines, what) = match finding {
@@ -371,7 +378,12 @@ impl Comparison {
                     (&mut self.problems, format!("{column} changed"))
                 }
                 Finding::Written(write) => {
-                    self.erased += if *write == ERASED { count } else { 0 };
+                    let since = if *write == ERASED {
+                        &mut erased
+                    } else {
+                        &mut written
+                    };
+                    since.extend(ats);
                     (&mut self.notes, write.to_string())
                 }
             };
@@ -380,6 +392,8 @@ impl Comparison {
         }
         self.rows.push((file.rows, places.len()));
         self.changed += changed.len();
+        self.written += written.difference(&erased).count();
+        self.erased += erased.len();
     }
 
     /// Notes that the two may be the wrong way round, or of two chains.
@@ -395,8 +409,10 @@ impl Comparison {
             ));
         }
         // A leaf's hash commits to every leaf before it (spec §5): two chains
-        // that share none differ from their first leaf on.
-        if !earlier.is_empty() && !earlier.keys().any(|hash| later.contains_key(hash)) {
+        // that share none differ from their first leaf on. A bundle with no
+        // leaf shows no chain.
+        let both = !earlier.is_empty() && !later.is_empty();
+        if both && !earlier.keys().any(|hash| later.contains_key(hash)) {
             let line = "no leaf of the earlier bundle is in this one: it is of another \
                         deployment, or the chain was rebuilt from its first leaf";
             self.notes.push(line.to_string());
