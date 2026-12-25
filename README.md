@@ -17,7 +17,7 @@ cargo build --release
 ```
 
 ```
-pylae-verify 0.2.0 — structural verification (evidence format spec 0.2)
+pylae-verify 0.2.0 — structural verification (evidence format spec 0.3)
 bundle: tests/fixtures/demo-bundle
 exported by Pylae 0.2.1
 leaves: 65 (actions 50, responses 0, erasures 13, events 2) · blocks: 2 · snapshots: 0 · config artifacts: 4
@@ -181,7 +181,7 @@ Scripts should read the exit code. The report text is not a stable interface.
 ## Specification and versioning
 
 [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) is the contract. It is currently
-**version 0.2, draft**. `pylae-verify --version` prints the spec version this build
+**version 0.3, draft**. `pylae-verify --version` prints the spec version this build
 implements. [`tests/spec.rs`](./tests/spec.rs) fails if that version differs from the
 document's header, and it recomputes the §2.3 conformance vector from the document text.
 Spec §11 states that an implementation which cannot reproduce §2.3 is not conformant.

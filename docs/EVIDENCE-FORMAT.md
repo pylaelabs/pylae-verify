@@ -1,6 +1,6 @@
 # Pylae Evidence Format Specification
 
-*Version 0.2 (draft) · derived from the reference implementation at product version 0.2.5 · status: DRAFT: while its major version is 0, any version of this document may change anything.*
+*Version 0.3 (draft) · derived from the reference implementation at the product version after 0.2.6 · status: DRAFT: while its major version is 0, any version of this document may change anything.*
 
 This document specifies the on-disk format and cryptographic construction of a Pylae
 **evidence bundle** — the output of `pylae chain export` — in enough detail for an
@@ -351,10 +351,10 @@ then attests a destruction that did not happen.
 every other column the row still carries is kept only because the redaction does not name
 it, and a verifier MUST NOT report the two alike. What the redaction destroys is the evaluation's
 inputs and its trace — the columns listed above — and not the coarse grounds of the call:
-`decision_source` names which control decided (a policy, a contract, the cost ceiling, the
-blast-radius scorer, the security posture), `policy_id` names the rule that matched when one
-did, and the bundle ships no rule catalogue, so that identifier names a rule without
-disclosing it. An erased action that carried a forensic snapshot still ships it in
+`decision_source` names which control decided (a policy, a contract, the cost ceiling, a cost
+that could not be resolved, the blast-radius scorer, the security posture), `policy_id` names
+the rule that matched when one did, and the bundle ships no rule catalogue, so that identifier
+names a rule without disclosing it. An erased action that carried a forensic snapshot still ships it in
 `snapshots.jsonl` (§9), `damage_estimate` included. A verifier that renders an erased action
 MUST mark it as erased — the row carries `redacted_marker_hash` (§9) and its tombstone
 resolves under the rule below — and MUST NOT present what the row still carries as content
@@ -524,7 +524,7 @@ completeness; it is **not** part of the keyless guarantee.
   `pin.revalidated_to_quarantined`, `pin.revalidated_to_trusted`, `policy.changed`,
   `policy.engine_behind`, `policy.engine_caught_up`, `policy_deleted`, `policy_disabled`,
   `policy_enabled`, `posture_auto_changed`, `posture_changed`, `posture_reset_to_auto`,
-  `proxy.agent_status_indeterminate`, `proxy.boot`, `proxy.boot_without_defenses`,
+  `proxy.action_not_sent`, `proxy.agent_status_indeterminate`, `proxy.boot`, `proxy.boot_without_defenses`,
   `proxy.buffer_gap_window`, `proxy.chain_gap`, `proxy.panic`, `proxy.payload_truncated`,
   `proxy.response_leaf_withheld`, `proxy.store_degraded`, `proxy.store_recovery`,
   `proxy.upstream_delivery_indeterminate`, `server_quarantine.blocked`,
@@ -1030,8 +1030,42 @@ chain, which says how the previous owner left (`handover`, an additive field) or
 was taken (`reclaimed_because`, additive too); `actions.retention_backlog`, a retention pass that left rows past their
 horizon, with its `reason`; `chain.audit_completed`, the record of a full audit a running
 deployment made; `chain.finding_observed`, what the live check saw that the record did not yet
-hold; and `storage.log_truncation_receipt`, a truncation of the write-ahead log and the erasures
-it covers.
+hold; `storage.log_truncation_receipt`, a truncation of the write-ahead log and the erasures
+it covers; and the two that say what became of an allowed action's request.
+
+An action leaf is stamped before its request is sent, so a `decision` of `allow` says that the
+producer decided to send it, and not that it did. Two records say more of one action, which
+each names in `action_chain_version`, the `chain_version` its leaf was stamped with. If the
+action's row was never written, that slot does not hold its leaf: it holds none, or the leaf of
+another row, of which the record says nothing, and a `proxy.chain_gap` record is what accounts
+for the leaf that is missing. A producer writes at most one of the two for an action:
+
+- `proxy.action_not_sent`: the request did not leave for its server. Of an action that lists
+  what a server offers, which may take several requests, one per page, it says that none of them
+  left. Its `details` are `action_chain_version`, an integer, and `reason`:
+  - `not_recorded`: the producer refused the call because the action's row was not on disk;
+  - `not_delivered`: the transport established that the request was not delivered, and it was not
+    sent again with success;
+  - `held_back`: the request was not delivered, and once connected again the producer refused to
+    send it;
+  - `listing_abandoned`: a listing of several servers was answered, because of another server,
+    before this one was asked.
+- `proxy.upstream_delivery_indeterminate`: the request may have reached its server, and the
+  producer read no MCP answer to it: none came, or what came was not one, an HTTP error among
+  them. Of an action that lists what a server offers, it speaks of the last page asked for: those
+  before it were answered. Its `details` are `action_chain_version` and `action_id`, the row's
+  id, which no action leaf commits to, both null when the producer failed to record the action
+  and sent its request all the same; `server`, `method` and `tool`, the last null when the
+  request names none; `delivery`, always `indeterminate`; and `reason`, present only as
+  `message_too_large`, when the server answered with more than the producer reads. Producers up
+  to product version 0.2.6 wrote it without `action_chain_version`, so it is joined to its action
+  by `action_id`; they added `error`, the text of the failure, and wrote no record of either type
+  for a listing.
+
+An action with one of these records may also hold a response: it is then the answer the producer
+gave in the server's place. **The absence of both records does not prove that the request was
+sent.** A producer that stops between the action's leaf and the record leaves neither, and
+producers up to product version 0.2.6 did not write the first.
 
 ---
 

@@ -1,8 +1,11 @@
-//! pylae-verify 0.2.0 reads Level 1 of spec 0.2: it says so, a sealed block
-//! with a slot no leaf holds is a gap and not a discrepancy, claims are read
-//! by the rule 0.2 writes, `response_hash` on an erased row is judged by the
-//! version that exported the bundle, the conformance bundle carries a leaf of
-//! every newly signed type, and the frozen demo still verifies.
+//! pylae-verify 0.2.0 reads Level 1 of spec 0.3, and says so; and it reads it
+//! by the rules spec 0.2 wrote, which 0.3 keeps: a sealed block with a slot no
+//! leaf holds is a gap and not a discrepancy, claims are read by the rule 0.2
+//! writes, `response_hash` on an erased row is judged by the version that
+//! exported the bundle, the conformance bundle carries a leaf of every type
+//! 0.2 adds to the signed list, and the frozen demo still verifies. The records
+//! 0.3 adds of what became of an allowed action's request are leaves as any
+//! other.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,46 +33,47 @@ fn run(dir: &Path) -> (i32, String) {
     )
 }
 
-/// Whether `text` says `spec 0.2` and no other spec version.
-fn says_spec_0_2(text: &str) -> bool {
-    let at = text.find("spec 0.2");
+/// Whether `text` says `spec 0.3` and no other spec version.
+fn says_spec_0_3(text: &str) -> bool {
+    let at = text.find("spec 0.3");
     at.is_some_and(|i| {
-        !text[i + "spec 0.2".len()..]
+        !text[i + "spec 0.3".len()..]
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_digit() || c == '.')
     }) && !text.contains("spec 0.1")
+        && !text.contains("spec 0.2")
 }
 
 // ── The version it reads ─────────────────────────────────────────────────
 
 /// **Guarantee:** `--version` and the first line of the report say
-/// «spec 0.2».
+/// «spec 0.3».
 #[test]
-fn the_version_and_the_reports_first_line_say_spec_0_2() {
+fn the_version_and_the_reports_first_line_say_spec_0_3() {
     let out = Command::new(env!("CARGO_BIN_EXE_pylae-verify"))
         .arg("--version")
         .output()
         .expect("run pylae-verify --version");
     let version = String::from_utf8(out.stdout).expect("utf-8");
-    assert!(says_spec_0_2(&version), "--version: {version}");
+    assert!(says_spec_0_3(&version), "--version: {version}");
 
     let (_, report) = run(Path::new(DEMO));
     let first = report.lines().next().expect("a first line");
-    assert!(says_spec_0_2(first), "the report's first line: {first}");
+    assert!(says_spec_0_3(first), "the report's first line: {first}");
 }
 
-/// **Guarantee:** the README's «Try it» shows «spec 0.2», and VERSIONING
-/// names spec 0.2.
+/// **Guarantee:** the README's «Try it» shows «spec 0.3», and VERSIONING
+/// names spec 0.3.
 #[test]
-fn the_readme_try_it_and_versioning_name_spec_0_2() {
+fn the_readme_try_it_and_versioning_name_spec_0_3() {
     let readme = std::fs::read_to_string("README.md").expect("README.md");
     let try_it = &readme[readme.find("## Try it").expect("the Try it section")..];
     let shown = try_it
         .lines()
         .find(|l| l.starts_with("pylae-verify ") && l.contains("structural verification"))
         .expect("the first line of the report Try it shows");
-    assert!(says_spec_0_2(shown), "README's Try it shows: {shown}");
+    assert!(says_spec_0_3(shown), "README's Try it shows: {shown}");
     let versioning = std::fs::read_to_string("VERSIONING.md").expect("VERSIONING.md");
     let row = versioning
         .lines()
@@ -82,7 +86,7 @@ fn the_readme_try_it_and_versioning_name_spec_0_2() {
         .unwrap_or("")
         .trim();
     assert!(
-        cell.starts_with("0.2"),
+        cell.starts_with("0.3"),
         "VERSIONING names spec version {cell:?}: {row}"
     );
 }
@@ -361,16 +365,16 @@ fn the_merkle_line_of_a_sealed_block_short_of_a_leaf_is_a_gap_not_ok() {
     );
 }
 
-/// **Guarantee:** the README is up to date with spec 0.2 —
-/// it names no other spec version, and its table of exit codes counts the
-/// sealed block with a slot no leaf holds under exit 3, which that block
-/// gives.
+/// **Guarantee:** the README is up to date with spec 0.3 —
+/// it gives no other version as the current one, and its table of exit codes
+/// counts the sealed block with a slot no leaf holds under exit 3, which that
+/// block gives.
 #[test]
-fn the_readme_names_spec_0_2_only_and_its_exit_3_row_counts_the_sealed_block() {
+fn the_readme_gives_spec_0_3_as_current_and_its_exit_3_row_counts_the_sealed_block() {
     let readme = std::fs::read_to_string("README.md").expect("README.md");
     assert!(
-        !readme.contains("spec 0.1"),
-        "the README still names spec 0.1"
+        readme.contains("**version 0.3, draft**") && !readme.contains("spec 0.1"),
+        "the README gives another spec version as the current one"
     );
     let row = readme
         .lines()
@@ -404,6 +408,46 @@ fn a_full_sealed_block_has_its_root_judged() {
     let altered = Written::new("full-block-root", &chain.events_jsonl(), &[wrong]);
     let (code, report) = run(&altered.0);
     assert_eq!(code, 1, "{report}");
+}
+
+/// **Guarantee:** the two records of what became of an allowed action's
+/// request are leaves as any other: a bundle that carries them verifies, and
+/// one where what a record says was changed does not.
+#[test]
+fn the_records_of_what_became_of_a_request_are_leaves_as_any_other() {
+    let mut chain = Chain::new();
+    chain.event("test.event", json!({ "n": 1 }));
+    chain.event(
+        "proxy.action_not_sent",
+        json!({ "action_chain_version": 1, "reason": "not_delivered" }),
+    );
+    chain.event(
+        "proxy.upstream_delivery_indeterminate",
+        json!({
+            "action_chain_version": 1,
+            "action_id": null,
+            "server": "a",
+            "method": "tools/list",
+            "tool": null,
+            "delivery": "indeterminate",
+            "reason": "message_too_large",
+        }),
+    );
+    let events = chain.events_jsonl();
+    let honest = Written::new("request-records", &events, &[]);
+    let (code, report) = run(&honest.0);
+    assert_eq!(code, 0, "{report}");
+
+    for (said, instead) in [
+        ("not_delivered", "held_back"),
+        ("message_too_large", "message_too_small"),
+    ] {
+        let changed = events.replace(said, instead);
+        assert_ne!(changed, events, "premise: a record says {said}");
+        let altered = Written::new(&format!("request-records-{said}"), &changed, &[]);
+        let (code, report) = run(&altered.0);
+        assert_eq!(code, 1, "{said} read as {instead}: {report}");
+    }
 }
 
 // ── Claims, by the rule 0.2 writes ───────────────────────────────────────

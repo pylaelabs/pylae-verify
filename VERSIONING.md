@@ -4,7 +4,7 @@ Three things carry a version, and they move independently.
 
 | What | Where it is written | Current |
 |---|---|---|
-| The evidence format specification | header of [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) | 0.2 (draft) |
+| The evidence format specification | header of [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) | 0.3 (draft) |
 | Each cryptographic construction | its domain separator, spec §3 (`pylae:chain_hash:v4`, `pylae:genesis:v2`, …) | per construction |
 | This tool | `Cargo.toml`, printed by `pylae-verify --version` | 0.2.0 |
 
