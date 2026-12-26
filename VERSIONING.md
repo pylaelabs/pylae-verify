@@ -94,5 +94,6 @@ checkable with a current binary.
 
 `docs/EVIDENCE-FORMAT.md` is published here, next to the code that implements it.
 The Pylae product team writes it. A change to it lands in this repository as its own commit,
-together with the code and tests that implement the change, so the spec version and the
-verifier version move in the same commit.
+together with the code and tests that implement the change, so the document's version and the
+spec version this tool prints move in the same commit. The tool's own version moves
+separately.

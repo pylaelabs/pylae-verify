@@ -1035,14 +1035,15 @@ it covers; and the two that say what became of an allowed action's request.
 
 An action leaf is stamped before its request is sent, so a `decision` of `allow` says that the
 producer decided to send it, and not that it did. Two records say more of one action, which
-each names in `action_chain_version`, the `chain_version` its leaf was stamped with. If the
-action's row was never written, that slot does not hold its leaf: it holds none, or the leaf of
-another row, of which the record says nothing, and a `proxy.chain_gap` record is what accounts
-for the leaf that is missing. A producer writes at most one of the two for an action:
+each names in `action_chain_version`, the `chain_version` its leaf was stamped with, and in
+`action_id`, its row's `id`, which no action leaf commits to. If the action's row was never
+written, that slot does not hold its leaf: it holds none, or the leaf of another row, which has
+another `id` and of which the record says nothing, and a `proxy.chain_gap` record is what
+accounts for the leaf that is missing. A producer writes at most one of the two for an action:
 
 - `proxy.action_not_sent`: the request did not leave for its server. Of an action that lists
   what a server offers, which may take several requests, one per page, it says that none of them
-  left. Its `details` are `action_chain_version`, an integer, and `reason`:
+  left. Its `details` are `action_chain_version`, an integer, `action_id`, and `reason`:
   - `not_recorded`: the producer refused the call because the action's row was not on disk;
   - `not_delivered`: the transport established that the request was not delivered, and it was not
     sent again with success;
@@ -1053,19 +1054,25 @@ for the leaf that is missing. A producer writes at most one of the two for an ac
 - `proxy.upstream_delivery_indeterminate`: the request may have reached its server, and the
   producer read no MCP answer to it: none came, or what came was not one, an HTTP error among
   them. Of an action that lists what a server offers, it speaks of the last page asked for: those
-  before it were answered. Its `details` are `action_chain_version` and `action_id`, the row's
-  id, which no action leaf commits to, both null when the producer failed to record the action
-  and sent its request all the same; `server`, `method` and `tool`, the last null when the
-  request names none; `delivery`, always `indeterminate`; and `reason`, present only as
-  `message_too_large`, when the server answered with more than the producer reads. Producers up
-  to product version 0.2.6 wrote it without `action_chain_version`, so it is joined to its action
-  by `action_id`; they added `error`, the text of the failure, and wrote no record of either type
-  for a listing.
+  before it were answered. Its `details` are `action_chain_version` and `action_id`, both null
+  when the producer failed to record the action and sent its request all the same; `server`,
+  `method` and `tool`, the last null when the request names none; `delivery`, always
+  `indeterminate`; and `reason`, present only as `message_too_large`, when the server answered
+  with more than the producer reads. Producers up to product version 0.2.6 wrote it without
+  `action_chain_version`, so it is joined to its action by `action_id`; they added `error`, the
+  text of the failure, and wrote no record of either type for a listing.
 
 An action with one of these records may also hold a response: it is then the answer the producer
-gave in the server's place. **The absence of both records does not prove that the request was
-sent.** A producer that stops between the action's leaf and the record leaves neither, and
-producers up to product version 0.2.6 did not write the first.
+gave in the server's place. Without either record, the response of an action that lists what a
+server offers may still be the producer's: when a listing fails because of another server or of
+a later page, or leaves a server out after a page of it was answered, the producer's answer is
+recorded also for a server that had answered, and no record says so. **The absence of both
+records does not prove that the request was sent.** A producer that stops between the action's
+leaf and the record leaves neither, and producers up to product version 0.2.6 did not write the
+first.
+
+Both records are the producer's account. Recomputing their leaves does not show that what they
+say is true, and a verifier that reports what they say reports it as the producer's statement.
 
 ---
 

@@ -33,16 +33,36 @@ fn run(dir: &Path) -> (i32, String) {
     )
 }
 
-/// Whether `text` says `spec 0.3` and no other spec version.
+/// Whether every spec version `text` names, and it names one, is 0.3.
 fn says_spec_0_3(text: &str) -> bool {
-    let at = text.find("spec 0.3");
-    at.is_some_and(|i| {
-        !text[i + "spec 0.3".len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit() || c == '.')
-    }) && !text.contains("spec 0.1")
-        && !text.contains("spec 0.2")
+    let named: Vec<&str> = text
+        .split("spec ")
+        .skip(1)
+        .map(|after| {
+            let end = after.find(|c: char| !c.is_ascii_digit() && c != '.');
+            after[..end.unwrap_or(after.len())].trim_end_matches('.')
+        })
+        .filter(|version| !version.is_empty())
+        .collect();
+    !named.is_empty() && named.iter().all(|version| *version == "0.3")
+}
+
+/// **Control:** another version beside 0.3, or one that only starts like it,
+/// is not taken for it.
+#[test]
+fn another_spec_version_is_not_read_as_0_3() {
+    for said in ["(evidence format spec 0.3)", "spec 0.3.", "of spec 0.3"] {
+        assert!(says_spec_0_3(said), "{said}");
+    }
+    for other in [
+        "spec 0.3 and spec 0.4",
+        "spec 0.30",
+        "spec 0.3.1",
+        "spec 1.0",
+        "the spec",
+    ] {
+        assert!(!says_spec_0_3(other), "{other}");
+    }
 }
 
 // ── The version it reads ─────────────────────────────────────────────────
@@ -85,10 +105,7 @@ fn the_readme_try_it_and_versioning_name_spec_0_3() {
         .next()
         .unwrap_or("")
         .trim();
-    assert!(
-        cell.starts_with("0.3"),
-        "VERSIONING names spec version {cell:?}: {row}"
-    );
+    assert_eq!(cell, "0.3 (draft)", "VERSIONING's spec version: {row}");
 }
 
 // ── Synthetic chains, leaf by leaf ───────────────────────────────────────
