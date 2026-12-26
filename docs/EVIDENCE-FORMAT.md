@@ -1106,15 +1106,17 @@ affected: { type: "global" | "agent" | "server" | "policy" | "contract" | "cost_
             name: string, the name used to decide, absent when it has none }
 ```
 
-- `channel` is how the decision came. A decision that a policy file, the demo or the command
-  line took has no key, and says which of them it was.
+- `channel` is how the decision came. A record born without a key says which channel it was: a
+  policy file, the demo or, for `chain.gap_attested` alone, the command line. A key created at
+  the producer's first start, or created or revoked on the command line, leaves no
+  `api_key.lifecycle`.
 - What there is only one of — the global kill switch, the posture, the cost ceiling — carries
   `type` alone. The `name` of a `contract` is its agent, that of a `tool_pin` is
   `<server>/<tool>`, and that of an `audit_chain` the run of slots, `<lost_from>-<lost_to>`. The
   `id` of a `recommendation` is its `rec_id`, 64 hex characters; every other is a UUID. An
   `agent` or a `server` without `id` is a name no row answered to, or one the producer could not
   look up: `target_resolved` says which. A `tool_pin` without `id` is one the decision created,
-  and an `api_key` without `name` is an id no key had.
+  and an `api_key` without `name` is an id no key had, or a key whose name is empty.
 - `via`, which some of these records carry, says what operation made the change, and `channel`
   what way it came: `api`, `update` and `apply` come with the channel `api`, `file_sync` with
   `policy_file`, and `demo` with `demo`. A record of a policy or of a contract without `via`
@@ -1122,18 +1124,26 @@ affected: { type: "global" | "agent" | "server" | "policy" | "contract" | "cost_
 - The `approver` of an escalation's record names the same key as its `actor`.
 
 `pin.relabeled` is an operator's restriction of a tool pin, to `quarantined` or to `revoked`,
-and never a return to trust, which is `pin.revalidated_to_trusted`. It carries `server_name`,
-`tool_name`, `previous_status`, what the database said, null for a pin born there;
-`enforced_status`, what the producer was applying until then, null when it applied none; and
-`new_status`. The restriction is in force before its record is written and does not depend on
-it, so **the order of a pin's leaves is not the order its changes were applied in, and the last
-one does not prove the status in force.** Nor does the absence of a record prove that a pin was
-not restricted.
+and never a return to trust, which is `pin.revalidated_to_trusted`. It carries `method`,
+always `operator_relabel`, `server_name`, `tool_name`, `previous_status`, what the database
+said, null for a pin born there; `enforced_status`, what the producer was applying until then,
+null when it applied none; and `new_status`. The restriction is in force before its record is
+written and does not depend on it, so **the order of a pin's leaves is not the order its changes
+were applied in, and the last one does not prove the status in force.**
+
+**The absence of a record does not prove that no decision was taken.** Several take effect
+before their record is written, and a record written unsealed is not in the bundle.
+`kill_switch.journal_recovered`, which a start seals for a stop its journal on disk still held,
+is not one of the twenty-six: it names the key that asked by its name only, in `triggered_by`.
 
 A verifier consumes neither object. They are the producer's account of who asked, with the
 origin the signature gives them (§8) and no more: recomputing the leaf shows that the record
-agrees with the chain, not that the holder of that key took the decision. Producers up to
-product version 0.2.6 wrote neither object, and no `pin.relabeled`.
+agrees with the chain, not that the holder of that key took the decision. Only the producer can
+match a fingerprint to a key, and not once a rotation of the secret that keys the hash has
+replaced the hash it stored. The bundle says whose key a `key_id` is only where a record gives
+its name: an `api_key.lifecycle` of that key, or one that writes the name before the id, as
+`resolved_by` does in `escalation.approved`. Producers up to product version 0.2.6 wrote neither
+object, and no `pin.relabeled`.
 
 ---
 
