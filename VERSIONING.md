@@ -26,6 +26,7 @@ What this build does with input it was not written for:
 | A field it does not know, on any line | ignored, and with `--earlier` named only when the row differs, not compared; a name repeated in its object, or in any object inside it, leaves the bundle unreadable, exit 2 | spec §9 |
 | A row of a `.jsonl` file, a `MANIFEST.json` or an entry of its `files`, or an `identity.json`, that is not a JSON object, such as a list of its values | rejected: unreadable, exit 2 | spec §9 |
 | An `event_type` whose payload it does not interpret | hashed as part of the leaf, not interpreted | spec §9, `events.jsonl` |
+| A record beside an allowed action (spec §9.3) that names no action of the bundle | hashed as any leaf; counted beside no action, and not a failure | spec §10 |
 | A `config_archive.jsonl` row of unknown `kind` | reported as a note (`unknown config kind`), not a failure; a name repeated in an object of its `content`, when that is JSON, leaves the bundle unreadable, exit 2 | `src/verify.rs`, spec §9 |
 | A leaf produced under a domain separator other than the one in §3 | leaf recomputation fails; the bundle is reported **not intact** | spec §11 |
 | `blocks.jsonl` out of ascending `block_number` order | verified in ascending order; a note | spec §9 |

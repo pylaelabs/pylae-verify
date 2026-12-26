@@ -23,6 +23,7 @@ use std::process::ExitCode;
 
 use pylae_verify::bundle::{Bundle, BundleWithText};
 use pylae_verify::compare::{compare, Comparison};
+use pylae_verify::records::{named_records, named_slots, Records};
 use pylae_verify::verify::{self, Outcome, Report};
 use pylae_verify::SPEC_VERSION;
 
@@ -311,11 +312,120 @@ fn print_report(b: &Bundle, r: &Report) {
         );
         list(&r.config_unresolved);
     }
+    note_allowed_actions(r);
 
     println!("\nLevel 2 — attribution (authorship / anti-operator tamper):");
     println!(
         "  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)"
     );
+}
+
+/// The note of spec §10, "The records beside an allowed action". Its first
+/// line says what it is worth, which is what Level 1 concluded; its labels
+/// name the records and never say what became of a call.
+fn note_allowed_actions(r: &Report) {
+    let worth = match r.outcome() {
+        Outcome::Ok => "Level 1 shows the bundle consistent, not who wrote it (spec §10)",
+        Outcome::Gaps => {
+            "Level 1 concludes GAPS: it has not shown the bundle consistent throughout, and never \
+             shows who wrote it (spec §10); what it could not check is listed above"
+        }
+        Outcome::Failed => {
+            "Level 1 concludes FAILED: it has not shown the bundle consistent, and never shows \
+             who wrote it (spec §10)"
+        }
+    };
+    let allowed = &r.allowed_actions;
+    println!(
+        "  [note] allowed actions in this bundle's sealed blocks: {}, by the records the rows \
+         hold for each — as the rows state it; {worth}",
+        allowed.counted()
+    );
+    let line = |text: String| println!("           - {text}");
+    let of = |records: Records| allowed.sealed.get(&records);
+    let none = Records::default();
+    if let Some(slots) = of(Records {
+        responses: 1,
+        ..none
+    }) {
+        // The only slots of counted actions not listed: those of every other one are.
+        line(format!(
+            "a response leaf, the server's or Pylae's, and nothing else (matched by row, which \
+             no leaf seals): {}",
+            slots.len()
+        ));
+    }
+    if let Some(slots) = of(Records {
+        indeterminate: 1,
+        ..none
+    }) {
+        line(format!(
+            "an indeterminate-delivery event, and nothing else (its details may say more): {}, \
+             at {}",
+            slots.len(),
+            named_slots(slots)
+        ));
+    }
+    if let Some(slots) = of(Records {
+        not_sealed: 1,
+        ..none
+    }) {
+        line(format!(
+            "a response-not-sealed event, and nothing else: {}, at {} (matched by slot alone)",
+            slots.len(),
+            named_slots(slots)
+        ));
+    }
+    if let Some(slots) = of(Records {
+        not_sent: 1,
+        ..none
+    }) {
+        line(format!(
+            "a not-sent event, and nothing else: {}, at {}",
+            slots.len(),
+            named_slots(slots)
+        ));
+    }
+    let several = || allowed.sealed.iter().filter(|(rec, _)| rec.total() > 1);
+    line(format!(
+        "more than one record: {}",
+        several().map(|(_, slots)| slots.len()).sum::<usize>()
+    ));
+    for (records, slots) in several() {
+        let mut text = format!(
+            "{}: {}, at {}",
+            named_records(records),
+            slots.len(),
+            named_slots(slots)
+        );
+        if records.not_sealed > 0 {
+            text.push_str(" (response-not-sealed event: matched by slot alone)");
+        }
+        if records.contradict() {
+            text.push_str(" (one contradicts the other)");
+        }
+        println!("               {text}");
+    }
+    line(match of(none) {
+        None => "none of these records: 0".to_string(),
+        Some(slots) => format!(
+            "none of these records: {}, at {}; this note does not say what became of {}",
+            slots.len(),
+            named_slots(slots),
+            if slots.len() == 1 { "it" } else { "each" }
+        ),
+    });
+    let outside = "outside every sealed block of this bundle, so not counted above";
+    line(match allowed.outside_slots {
+        None => format!("{outside}: 0"),
+        Some((first, last)) if first == last => {
+            format!("{outside}: {}, at slot {first}", allowed.outside)
+        }
+        Some((first, last)) => format!(
+            "{outside}: {}, in slots {first} to {last}; other leaves may sit in between",
+            allowed.outside
+        ),
+    });
 }
 
 /// What of an earlier bundle is missing from the one verified, or changed.

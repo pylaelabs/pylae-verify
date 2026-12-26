@@ -33,6 +33,10 @@ Level 1 — structural (keyless):
   [ok]   forensic snapshots (inputs recompute their hash)
   [ok]   config anchors (content-addressed)
   [ok]   config anchors named by the chain: 2, 0 without a row (spec §9.2)
+  [note] allowed actions in this bundle's sealed blocks: 39, by the records the rows hold for each — as the rows state it; Level 1 shows the bundle consistent, not who wrote it (spec §10)
+           - more than one record: 0
+           - none of these records: 39, at slots 2, 4–5, 7–28, 31–35, 37–42, 46–47, 49; this note does not say what became of each
+           - outside every sealed block of this bundle, so not counted above: 0
 
 Level 2 — attribution (authorship / anti-operator tamper):
   [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)
@@ -40,7 +44,10 @@ Level 2 — attribution (authorship / anti-operator tamper):
 RESULT: OK — structural integrity verified (65 leaves, 2 blocks).
 ```
 
-Now change one byte. The first action ran in 2026, and this edit backdates it to 2025:
+The last note finds no record beside any of the 39 allowed actions because this bundle was
+generated with no server behind it: no request was sent, and no response was recorded.
+
+Now change one byte. The first action was recorded in 2026, and this edit backdates it to 2025:
 
 ```bash
 cp -r tests/fixtures/demo-bundle tampered
@@ -87,8 +94,9 @@ field §5.1 folds.
 ## What each check establishes, and what it does not
 
 Everything below needs no key, so any reader of the bundle can run it. The checks are
-**Level 1, structural** (spec §10), except the last one: that is this tool's own, not the
-format's, and it runs only with `--earlier`.
+**Level 1, structural** (spec §10), except the last two rows. The records beside an allowed
+action are a note, which checks nothing. The comparison with an earlier bundle is this tool's
+own, not the format's, and it runs only with `--earlier`.
 
 | Check | Establishes | Does not establish |
 |---|---|---|
@@ -101,6 +109,7 @@ format's, and it runs only with `--earlier`.
 | **Tombstones** (§6) | each GDPR erasure's `tombstone_hash` recomputes and matches the `redacted_marker_hash` on the action it erased; an erased action without that marker is reported; an erased row that still carries a column the erasure clears is a partial erasure, reported as a note when the Pylae version that exported the bundle predates clearing that column | the erased content. It is gone by design, and only its hash commitment remains. The check runs from each erasure to its action, not the other way round. |
 | **Forensic snapshots** (§2.2, §9) | each `snapshot_hash` recomputes from the six inputs the bundle ships | that the inputs were right when they were captured. The action leaf commits to the snapshot's *hash*, so an edited input is invisible to the leaf check. The test `editing_a_snapshot_input_is_caught_only_by_the_snapshot_recompute` shows that this check catches it. |
 | **Config anchors** (§9.2) | every archived config (effective rules, CVE feed, rule manifest as payload or JWS) re-hashes to its own address, and the anchors come from a `compliance.config_active` leaf in the chain (its signature is Level 2 material and is not checked here), so a dropped archive row is reported | completeness. An anchored hash with no row is reported as a note, not a failure (spec §9.2). Tool pins are not exported; the rule-set fingerprints a demoted pin names are anchors too, and a missing one is reported like the others. |
+| **Records beside an allowed action** (§9.3, §10), a note | which records the rows hold for each allowed action in a sealed block: its response leaf, or an event that says its delivery is uncertain, its response was not sealed, or its request was not sent. It counts the actions with none and with more than one, gives their slots, and says how many allowed actions are in no block. The verdict and the exit code do not depend on it | what became of a call. An action with none of these records may have been sent and answered, and a response leaf does not say whether the server or Pylae answered. No leaf seals which action a response belongs to, and a response-not-sealed event names a slot, which another row may hold when the action's own was never written. The note is worth no more than what Level 1 concluded, which its first line says. |
 | **An earlier bundle** (`--earlier`) | every row of a bundle you kept is in this one, in the six `.jsonl` files, and every column of it says the same, sealed by a leaf or not. A row that differs and holds a value that cannot be read, such as a number no double has, counts as changed. What Pylae writes to an action after storing it is a note, with the slots, and not a change: for a call that was let through, its response, if it had none, and PII types and security flags, merged into the ones it had; the settlement of a cost it had reserved; and an erasure that this bundle carries and whose tombstone recomputes, which clears nine columns once (spec §6). The earlier bundle goes through Level 1 on its own, in one line | who changed a row, or why: a database put back from a backup lacks rows too. Nor that Pylae made a write that is a note: one made by hand in the same form is the same note, with the same exit code. `REPORT.md` and `identity.json` are not compared, and the report says so. A column this version does not know is not judged, and is named only when its row differs. Nothing is said of a slot that is a gap in the earlier bundle. |
 
 ## What it does not do

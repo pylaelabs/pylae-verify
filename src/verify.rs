@@ -12,6 +12,9 @@
 //! §10), which this level reports and does not thread linkage through, and
 //! which only Level 2 can tell explained from unexplained. A bundle whose
 //! only problem is gaps is therefore neither passed nor failed.
+//!
+//! The report also carries [`Report::allowed_actions`], which checks nothing:
+//! it says which records the rows hold beside each allowed action.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -23,6 +26,7 @@ use crate::chain::{
     block_root, genesis_hash, normalize_timestamp, tombstone_hash, ActionLeaf, ErasureLeaf,
     EventLeaf, ResponseLeaf, SnapshotInputs,
 };
+use crate::records::{beside_allowed_actions, AllowedActions};
 
 /// The highest slot and the highest block number a chain writes: 2^53 − 1,
 /// the largest integer every JSON reader holds exactly, far past any slot a
@@ -80,6 +84,10 @@ pub struct Report {
     pub located: Vec<i64>,
     /// Report-only lines about the claims Level 1 reads.
     pub claim_notes: Vec<String>,
+    /// The allowed actions, by the records the rows hold beside each (spec
+    /// §10). Report-only: neither [`Report::discrepancies`] nor
+    /// [`Report::outcome`] reads it.
+    pub allowed_actions: AllowedActions,
 }
 
 /// The leaves placed, by class: one per slot, so they add up to
@@ -182,7 +190,7 @@ impl<'b> Leaf<'b> {
 }
 
 /// Whether `v` is a slot or a block number a chain writes.
-fn in_domain(v: i64) -> bool {
+pub(crate) fn in_domain(v: i64) -> bool {
     (1..=DOMAIN_MAX).contains(&v)
 }
 
@@ -214,6 +222,7 @@ pub fn verify(b: &Bundle) -> Report {
     // ── MANIFEST integrity (spec §9.1) ─────────────────────────────────────
     let mut r = Report {
         manifest_problems: b.verify_manifest(),
+        allowed_actions: beside_allowed_actions(b),
         ..Default::default()
     };
 
@@ -865,7 +874,7 @@ fn version_triple(v: &str) -> Option<[u64; 3]> {
 /// Whether a block's header holds a value no chain writes: a number outside
 /// 1 to [`DOMAIN_MAX`], or a range that starts below slot 1, ends past
 /// [`DOMAIN_MAX`] or ends before it starts.
-fn header_out_of_domain(bl: &BlockRow) -> bool {
+pub(crate) fn header_out_of_domain(bl: &BlockRow) -> bool {
     !in_domain(bl.block_number)
         || bl.first_chain_version < 1
         || bl.last_chain_version > DOMAIN_MAX
