@@ -267,6 +267,8 @@ normative rule for recovering that value from a bundle.
   || write_str(target_action_id) || write_str(actor) || write_str(reason)
   || write_str(timestamp) || write_str(tombstone_hash)
 ```
+`actor` is opaque to the leaf and to the tombstone (§6), which fold the same text; §9 says what
+a producer writes in it.
 
 ### 5.3 Event leaf (`0x03`)
 ```
@@ -520,7 +522,7 @@ completeness; it is **not** part of the keyless guarantee.
   `gdpr_erasure`, `kill_switch.journal_recovered`, `kill_switch_activated`,
   `kill_switch_deactivated`, `license.cached_grant_boot`,
   `license.host_secret_blob_refreshed`, `manifest.runtime_coverage`, `parasitic_detected`,
-  `pii.detected`, `pin.demoted_pending_revalidation`, `pin.persist_failed`,
+  `pii.detected`, `pin.demoted_pending_revalidation`, `pin.persist_failed`, `pin.relabeled`,
   `pin.revalidated_to_quarantined`, `pin.revalidated_to_trusted`, `policy.changed`,
   `policy.engine_behind`, `policy.engine_caught_up`, `policy_deleted`, `policy_disabled`,
   `policy_enabled`, `posture_auto_changed`, `posture_changed`, `posture_reset_to_auto`,
@@ -718,7 +720,12 @@ the producer.
   `damage_estimate` is carried as the object `write_value` consumes; a verifier feeds it
   straight into the preimage without reshaping it.
 - **`erasures.jsonl`:** `target_action_id`, `actor`, `reason`, `timestamp`, `chain_version`,
-  `tombstone_hash`, `original_params_hash`, `chain_hash`.
+  `tombstone_hash`, `original_params_hash`, `chain_hash`. `actor` says who erased, and no
+  verification step interprets it: for an erasure asked for over the control API,
+  `key:<key id>:<key fingerprint>`, the two values the `actor` of a decision carries (§9.3), so
+  `key:` and a UUID, `:` and the rest, which holds `:` itself; for one the retention period
+  brings, `system:retention`. The demo writes authors of its own. Producers up to product
+  version 0.2.6 wrote the name of the API key instead, which two keys may share.
 - **`events.jsonl`:** `id`, `event_uid`, `event_type`, `timestamp`, `details` (object),
   `signature` (nullable), `chain_version`, `chain_hash`. The file carries every event row
   that holds a slot, whatever its type and wherever the slot is: an event of a type that is
@@ -989,7 +996,8 @@ mismatch, and a record of that slot whose `stamp_hash` it contradicts is no reco
 
 The payload also carries `channel`, how the operator asked: `cli` on the command line of the
 boot, `api` on the control plane of a boot holding the chain for it, with `key_id`, the API key
-that sent it. Neither is consumed.
+that sent it; and `actor` and `affected`, as every record of a decision does (below). None of
+them is consumed.
 
 The occupant of `resume_version` has no predecessor to recompute against, so the attestation
 binds it. For a leaf, `resume_digest` is its leaf hash (§5) recomputed with the ASCII string
@@ -1073,6 +1081,59 @@ first.
 
 Both records are the producer's account. Recomputing their leaves does not show that what they
 say is true, and a verifier that reports what they say reports it as the producer's statement.
+
+**Records of a decision.** Twenty-six of the listed types record a decision that an API key can
+take over the control API: `agent.binding_released`, `api_key.lifecycle`, `apply.executed`,
+`auto_remediation_dismissed`, `chain.gap_attested`, `contract.changed`,
+`cost_ceiling.config_changed`, `dismissal.created`, `escalation.approval_attempt_failed`,
+`escalation.approval_attempts_limited`, `escalation.approved`, `escalation.rejected`,
+`escalation.token_regenerated`, `escalation.token_revealed`, `gdpr_erasure`,
+`kill_switch_activated`, `kill_switch_deactivated`, `pin.relabeled`,
+`pin.revalidated_to_quarantined`, `pin.revalidated_to_trusted`, `policy.changed`,
+`policy_deleted`, `policy_disabled`, `policy_enabled`, `posture_changed` and
+`posture_reset_to_auto`. The `details` of each carry two objects beside its own fields, so the
+leaf commits who decided and on what:
+
+```
+actor:    { channel:         "api" | "policy_file" | "demo" | "cli",
+            key_id:          the UUID of the API key — with "api", and only then,
+            key_fingerprint: "sha256:" and the first 16 characters of the keyed hash the
+                             producer stored for that key at that moment — likewise }
+affected: { type: "global" | "agent" | "server" | "policy" | "contract" | "cost_ceiling"
+                  | "tool_pin" | "posture" | "remediation" | "api_key" | "recommendation"
+                  | "escalation" | "audit_chain",
+            id:   string, absent when it has none,
+            name: string, the name used to decide, absent when it has none }
+```
+
+- `channel` is how the decision came. A decision that a policy file, the demo or the command
+  line took has no key, and says which of them it was.
+- What there is only one of — the global kill switch, the posture, the cost ceiling — carries
+  `type` alone. The `name` of a `contract` is its agent, that of a `tool_pin` is
+  `<server>/<tool>`, and that of an `audit_chain` the run of slots, `<lost_from>-<lost_to>`. The
+  `id` of a `recommendation` is its `rec_id`, 64 hex characters; every other is a UUID. An
+  `agent` or a `server` without `id` is a name no row answered to, or one the producer could not
+  look up: `target_resolved` says which. A `tool_pin` without `id` is one the decision created,
+  and an `api_key` without `name` is an id no key had.
+- `via`, which some of these records carry, says what operation made the change, and `channel`
+  what way it came: `api`, `update` and `apply` come with the channel `api`, `file_sync` with
+  `policy_file`, and `demo` with `demo`. A record of a policy or of a contract without `via`
+  came with `api`.
+- The `approver` of an escalation's record names the same key as its `actor`.
+
+`pin.relabeled` is an operator's restriction of a tool pin, to `quarantined` or to `revoked`,
+and never a return to trust, which is `pin.revalidated_to_trusted`. It carries `server_name`,
+`tool_name`, `previous_status`, what the database said, null for a pin born there;
+`enforced_status`, what the producer was applying until then, null when it applied none; and
+`new_status`. The restriction is in force before its record is written and does not depend on
+it, so **the order of a pin's leaves is not the order its changes were applied in, and the last
+one does not prove the status in force.** Nor does the absence of a record prove that a pin was
+not restricted.
+
+A verifier consumes neither object. They are the producer's account of who asked, with the
+origin the signature gives them (§8) and no more: recomputing the leaf shows that the record
+agrees with the chain, not that the holder of that key took the decision. Producers up to
+product version 0.2.6 wrote neither object, and no `pin.relabeled`.
 
 ---
 
