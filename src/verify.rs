@@ -23,8 +23,8 @@ use serde_json::Value;
 use crate::bundle::{ActionRow, BlockRow, Bundle, ErasureRow, EventRow, SnapshotRow};
 use crate::canonical::{canonical_json, canonical_params_hash, canonical_value_hash, sha256_hex};
 use crate::chain::{
-    block_root, genesis_hash, normalize_timestamp, tombstone_hash, ActionLeaf, ErasureLeaf,
-    EventLeaf, ResponseLeaf, SnapshotInputs,
+    block_root, free_fingerprint, genesis_hash, normalize_timestamp, tombstone_hash, ActionLeaf,
+    ErasureLeaf, EventLeaf, ResponseLeaf, SnapshotInputs,
 };
 use crate::records::{beside_allowed_actions, AllowedActions};
 
@@ -38,6 +38,9 @@ pub const DOMAIN_MAX: i64 = (1 << 53) - 1;
 #[derive(Default)]
 pub struct Report {
     pub genesis_error: Option<String>,
+    /// The chain is read from the Free fingerprint of the bundle's own
+    /// `instance_id`, and not from the declared one (spec §4).
+    pub began_on_free: Option<BeganOnFree>,
     pub manifest_problems: Vec<String>,
     pub leaf_count: usize,
     /// `leaf_count` by class: they add up to it.
@@ -88,6 +91,20 @@ pub struct Report {
     /// §10). Report-only: neither [`Report::discrepancies`] nor
     /// [`Report::outcome`] reads it.
     pub allowed_actions: AllowedActions,
+}
+
+/// Why a chain is read from the Free fingerprint: the record of the move from
+/// it to the declared one, and what the walk found of the two leaves that
+/// reading rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeganOnFree {
+    /// The highest slot that holds such a record.
+    pub slot: i64,
+    /// The record's leaf recomputed, and no other row claims its slot.
+    pub record_recomputed: bool,
+    /// The first leaf recomputed, and so links to the Free genesis, and no
+    /// other row claims its slot.
+    pub first_leaf_recomputed: bool,
 }
 
 /// The leaves placed, by class: one per slot, so they add up to
@@ -218,6 +235,47 @@ fn place<'b>(
     }
 }
 
+/// The event type that records the move of a deployment from Free to Pro.
+const IDENTITY_UPGRADED: &str = "chain.identity_upgraded";
+
+/// The fingerprint the chain is read from (spec §4), and the slot of the
+/// record that says so when it is not the declared one.
+///
+/// It is the Free fingerprint of the bundle's own `instance_id` when a leaf
+/// records the move from it to `declared`, and `declared` in every other case.
+/// The Free one is computed here and only compared with the record's: a record
+/// decides which of the two it is, never its value. Whether the record's leaf
+/// holds is the walk's to find, like any leaf's: an altered one fails the
+/// bundle, and one after an empty slot leaves it with a gap.
+fn beginning(b: &Bundle, declared: &str) -> (String, Option<i64>) {
+    let free = b
+        .identity
+        .instance_id
+        .as_deref()
+        .and_then(free_fingerprint)
+        .filter(|free| !free.eq_ignore_ascii_case(declared));
+    if let Some(free) = free {
+        let names = |e: &EventRow, field: &str, fingerprint: &str| {
+            e.details.get(field).and_then(Value::as_str) == Some(fingerprint)
+        };
+        let slot = b
+            .events
+            .iter()
+            .filter(|e| {
+                e.event_type == IDENTITY_UPGRADED
+                    && in_domain(e.chain_version)
+                    && names(e, "old_fingerprint", &free)
+                    && names(e, "new_fingerprint", declared)
+            })
+            .map(|e| e.chain_version)
+            .max();
+        if slot.is_some() {
+            return (free, slot);
+        }
+    }
+    (declared.to_string(), None)
+}
+
 pub fn verify(b: &Bundle) -> Report {
     // ── MANIFEST integrity (spec §9.1) ─────────────────────────────────────
     let mut r = Report {
@@ -227,8 +285,14 @@ pub fn verify(b: &Bundle) -> Report {
     };
 
     // ── Genesis (spec §4) ──────────────────────────────────────────────────
+    // The declared fingerprint has to be one, wherever the chain began.
+    let mut move_recorded_at: Option<i64> = None;
     let genesis = match b.identity.stored_seed_fingerprint.as_deref() {
-        Some(fp) => match genesis_hash(fp) {
+        Some(declared) => match genesis_hash(declared).and_then(|_| {
+            let (fingerprint, slot) = beginning(b, declared);
+            move_recorded_at = slot;
+            genesis_hash(&fingerprint)
+        }) {
             Ok(g) => Some(g),
             Err(e) => {
                 r.genesis_error = Some(e);
@@ -414,6 +478,14 @@ pub fn verify(b: &Bundle) -> Report {
             ));
         }
     }
+
+    // A slot two leaves claim is a finding, and says of neither that it holds.
+    let holds = |slot: i64| recomputed_clean.contains(&slot) && !doubled.contains(&slot);
+    r.began_on_free = move_recorded_at.map(|slot| BeganOnFree {
+        slot,
+        record_recomputed: holds(slot),
+        first_leaf_recomputed: holds(1),
+    });
 
     // ── Level 1's MAY (spec §10): what claims locate around a gap ──────────
     let witnesses = level_one_witnesses(&b.events, &recomputed_clean, &mut r);

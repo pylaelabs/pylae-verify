@@ -228,10 +228,41 @@ genesis      := H( "pylae:genesis:v2" || fingerprint_bytes )
 genesis_hash := hex(genesis)
 ```
 
-`fingerprint_bytes` are the deployment fingerprint's raw bytes (derived from `instance_id`
-and, on Pro, the host secret). The bundle records the fingerprint in `identity.json`
-(`stored_seed_fingerprint`). A chain whose first leaf's `prev_hash` is not this deployment's
-`genesis_hash` is from a different deployment and MUST NOT validate here.
+`fingerprint_bytes` are the raw bytes of the deployment fingerprint the chain began under. A
+fingerprint is derived from the `instance_id` and, on Pro, the host secret (§8). `identity.json`
+declares the one the deployment had when the bundle was exported (`stored_seed_fingerprint`). It
+is also the one the chain began under, unless the deployment began on Free and moved to Pro: the
+move changes the fingerprint and rewrites no leaf, so the first leaf still links to the genesis of
+the Free fingerprint.
+
+The **Free fingerprint** of an `instance_id` is `hex(SHA-256(seed))`, with the seed of §8 and no
+host secret: computing it needs no key. §11.1 publishes one.
+
+**Which fingerprint a chain is read from (normative).** A verifier MUST start from the Free
+fingerprint of the `instance_id` in `identity.json` when `events.jsonl` carries a
+`chain.identity_upgraded` leaf (§9.3) whose `new_fingerprint` is `stored_seed_fingerprint` and
+whose `old_fingerprint` is that Free fingerprint; and from `stored_seed_fingerprint` in every
+other case.
+
+- It MUST compute the Free fingerprint, and MUST NOT take `old_fingerprint` from the record
+  unchecked: the chain would then begin wherever the record says.
+- The record counts whatever its slot, in a block or not. There may be several: a move that was
+  cut short leaves its record, and the one that completes writes another.
+- The record's leaf is recomputed in the walk like any other (§10). One that does not recompute
+  is a discrepancy, and one whose predecessor is missing is a gap's: neither passes.
+- An `instance_id` that is `null`, or is not a UUID, has no Free fingerprint. A UUID is 32 hex
+  digits, in either case, alone or with hyphens; only the form with hyphens may also be in
+  braces or after a lower-case `urn:uuid:`.
+
+A chain whose first leaf does not link to the genesis so found MUST NOT validate here: it is
+another deployment's, it was altered, or `identity.json` does not carry the `instance_id` it began
+under. A producer exports `instance_id` as `null` when its database records none, so the chain of
+a deployment that moved from Free to Pro may be whole and its bundle not show it.
+
+This says where the chain begins, and not who wrote it. Nothing here is checked with a key, so
+whoever can rewrite the rows can also add a record of a move from Free to a chain that
+began there, and declare the fingerprint it names. The declared fingerprint is not proved by the
+bundle.
 
 ---
 
@@ -442,6 +473,11 @@ completeness; it is **not** part of the keyless guarantee.
 > cannot distinguish it from one a third party minted, because they can mint one too. A
 > party without the seed cannot forge it — but on Free, holding the bundle *is* holding the
 > seed. Only on Pro does "without the seed" describe a bundle recipient.
+>
+> A chain that began on Free and moved to Pro (§4) has both. Its signed events up to the
+> `chain.identity_upgraded` of the move that completed, that one included, are signed under the
+> Free seed, with the Free fingerprint in their preimage, and what this section says of Free
+> holds for them; the later ones are signed under the Pro seed.
 >
 > The keyless guarantees of §§1–7 are unaffected: they depend on hash linkage and Merkle
 > recomputation, not on the seed.
@@ -737,8 +773,8 @@ the producer.
   `v1:`-prefixed tag §8 specifies — the column Level 2 verifies, without which an
   attributed gap cannot be checked at all.
   - `details` is opaque to the leaf hash — it is fed to `write_value` whole — but it is **not**
-    opaque to verification. Seven event types carry fields a verifier reads, and **§9.3 gives
-    their shape**: four feed the checks of §9.2 and §10, and three feed only a note, *The records
+    opaque to verification. Eight event types carry fields a verifier reads, and **§9.3 gives
+    their shape**: five feed the checks of §4, §9.2 and §10, and three feed only a note, *The records
     beside an allowed action* (§10), which a verifier MAY leave out. Every other event type's
     `details` is informational and a verifier hashes it without interpreting it.
 - **`blocks.jsonl`:** `block_number`, `merkle_root` (this **is** the `actions_count`-bound
@@ -831,10 +867,10 @@ replaced after the chain anchored the key, and no signature covers that.
 
 ### 9.3 Event payloads a verifier consumes
 
-Four `event_type` values carry a structured `details` that verification depends on, and three
+Five `event_type` values carry a structured `details` that verification depends on, and three
 more carry fields that feed only a note (*Records beside an allowed action*, below). This
 section gives the fields a verifier **consumes**; as everywhere in §9, a payload MAY carry
-more than is listed and a verifier MUST ignore what it does not know. In the four, a
+more than is listed and a verifier MUST ignore what it does not know. In the five, a
 **missing** listed field is a malformed payload, and the rule for each type says what to do
 about it. In the three, it is no failure: the record names no action, except an indeterminate
 delivery that lacks only `action_chain_version`, which is joined by its `action_id` (below).
@@ -1036,7 +1072,13 @@ fingerprints and may be resolved against `config_archive.jsonl` exactly like the
 §9.2 — but see the note there: they surface only for pins that were demoted, so they are not
 a complete pin list and MUST NOT be read as one.
 
-**Other signed records.** Every listed type (§8) but the four above and the three of the next
+**`chain.identity_upgraded`** — the deployment moved from Free to Pro, and its fingerprint
+changed. Consumed: `old_fingerprint` and `new_fingerprint`, each the 64-char lowercase hex of a
+fingerprint, compared as text. The record decides which fingerprint the chain is read from (§4),
+and is read at Level 1, without its signature. One that lacks either field, or whose pair is not
+the one §4 asks for, decides nothing: its leaf is hashed like any other.
+
+**Other signed records.** Every listed type (§8) but the five above and the three of the next
 heading carries a `details` no verification step consumes beyond the leaf hash and the
 signature, and a verifier hashes it without interpreting it. Among them:
 `chain.writer_changed`, the new owner's record of how it took the

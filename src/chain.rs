@@ -21,6 +21,8 @@ const DS_RESPONSE_CHAIN_HASH: &[u8] = b"pylae:response_chain_hash:v1";
 const DS_GENESIS: &[u8] = b"pylae:genesis:v2";
 const DS_TOMBSTONE: &[u8] = b"pylae:tombstone:v1";
 const DS_SNAPSHOT: &[u8] = b"pylae:snapshot_hash:v1";
+/// The salt of the seed derivation (spec §8).
+const DS_SEED: &[u8] = b"pylae:seed:v1";
 
 // ── Leaf-kind bytes (second byte of every chain-leaf preimage). ─────────────
 const KIND_ACTION: u8 = 0x00;
@@ -68,6 +70,65 @@ pub fn genesis_hash(fingerprint_hex: &str) -> Result<String, String> {
     buf.extend_from_slice(DS_GENESIS);
     buf.extend_from_slice(&raw);
     Ok(sha256_hex(&buf))
+}
+
+/// The Free fingerprint of an `instance_id` (spec §4, §8): the lowercase hex
+/// of the SHA-256 of the seed HKDF-SHA256 derives from the id's 16 bytes, with
+/// no host secret. `None` when the text is not a UUID.
+#[must_use]
+pub fn free_fingerprint(instance_id: &str) -> Option<String> {
+    let id = uuid_bytes(instance_id)?;
+    // HKDF with an empty `info` and one block of output: the extract step,
+    // then the first block of the expand step.
+    let prk = hmac_sha256(DS_SEED, &id);
+    let seed = hmac_sha256(&prk, &[1]);
+    Some(sha256_hex(&seed))
+}
+
+/// The 16 bytes of a UUID in any of its textual forms: 32 hex digits, or with
+/// hyphens, alone, in braces or after `urn:uuid:`. The digits are read in
+/// either case. The bundle carries the text the producer's database records.
+fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
+    let text = text.as_bytes();
+    let mut digits = [0u8; 32];
+    if text.len() == digits.len() {
+        digits.copy_from_slice(text);
+    } else {
+        let hyphenated = match text.len() {
+            36 => text,
+            38 => text.strip_prefix(b"{")?.strip_suffix(b"}")?,
+            45 => text.strip_prefix(b"urn:uuid:")?,
+            _ => return None,
+        };
+        let mut at = 0;
+        for (i, &c) in hyphenated.iter().enumerate() {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                if c != b'-' {
+                    return None;
+                }
+            } else {
+                digits[at] = c;
+                at += 1;
+            }
+        }
+    }
+    let mut id = [0u8; 16];
+    hex::decode_to_slice(digits, &mut id).ok()?;
+    Some(id)
+}
+
+/// HMAC-SHA256 (RFC 2104) under a key no longer than the hash's 64-byte block,
+/// as the two of the seed derivation are.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let padded = |with: u8, rest: &[u8]| {
+        let mut block = vec![with; 64];
+        for (b, k) in block.iter_mut().zip(key) {
+            *b ^= k;
+        }
+        block.extend_from_slice(rest);
+        sha256_bytes(&block)
+    };
+    padded(0x5c, &padded(0x36, message))
 }
 
 /// The six inputs of `snapshot_hash` (spec §2.2), as they travel in

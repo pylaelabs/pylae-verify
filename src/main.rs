@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use pylae_verify::bundle::{Bundle, BundleWithText};
 use pylae_verify::compare::{compare, Comparison};
 use pylae_verify::records::{named_records, named_slots, Records};
-use pylae_verify::verify::{self, Outcome, Report};
+use pylae_verify::verify::{self, BeganOnFree, Outcome, Report};
 use pylae_verify::SPEC_VERSION;
 
 fn main() -> ExitCode {
@@ -174,6 +174,38 @@ fn shown(value: &str) -> String {
     out
 }
 
+/// The genesis line: bare when the chain is read from the declared
+/// fingerprint, and otherwise with the record that says it began on Free. That
+/// it began there is said only when its first leaf links to the Free genesis.
+fn genesis_title(began: Option<BeganOnFree>) -> String {
+    let Some(BeganOnFree {
+        slot,
+        record_recomputed,
+        first_leaf_recomputed,
+    }) = began
+    else {
+        return "genesis".to_string();
+    };
+    let mut why = if first_leaf_recomputed {
+        format!(
+            "this chain began on Free: a chain.identity_upgraded leaf at slot {slot} records the \
+             move to the fingerprint identity.json declares"
+        )
+    } else {
+        format!(
+            "read from the Free fingerprint: a chain.identity_upgraded leaf at slot {slot} \
+             records the move from it to the one identity.json declares; no first leaf here \
+             is established to link to it"
+        )
+    };
+    if !record_recomputed {
+        why.push_str(&format!(
+            "; the leaf at slot {slot} does not recompute here, or another row claims that slot"
+        ));
+    }
+    format!("genesis ({why})")
+}
+
 fn section(title: &str, problems: &[String]) {
     if problems.is_empty() {
         println!("  [ok]   {title}");
@@ -223,7 +255,7 @@ fn print_report(b: &Bundle, r: &Report) {
 
     match &r.genesis_error {
         Some(e) => section("genesis", std::slice::from_ref(e)),
-        None => section("genesis", &[]),
+        None => section(&genesis_title(r.began_on_free), &[]),
     }
     section(
         "bundle manifest (SHA-256 of every file)",
@@ -560,5 +592,32 @@ fn print_result(r: &Report) {
             "RESULT: FAILED — {} discrepancy(ies) found. This bundle is not intact.",
             r.discrepancies()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line says that a chain began on Free only when its first leaf links
+    /// to the Free genesis, and never calls recomputed a record that was not.
+    #[test]
+    fn the_genesis_line_says_no_more_than_the_walk_found() {
+        let line = |record_recomputed, first_leaf_recomputed| {
+            genesis_title(Some(BeganOnFree {
+                slot: 5,
+                record_recomputed,
+                first_leaf_recomputed,
+            }))
+        };
+        assert_eq!(genesis_title(None), "genesis");
+        for record in [true, false] {
+            for first in [true, false] {
+                let line = line(record, first);
+                assert!(line.contains("at slot 5 "), "{line}");
+                assert_eq!(line.contains("began on Free"), first, "{line}");
+                assert_eq!(line.contains("does not recompute"), !record, "{line}");
+            }
+        }
     }
 }
