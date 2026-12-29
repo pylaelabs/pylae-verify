@@ -1144,6 +1144,35 @@ fn an_operational_column_edited_under_a_rewritten_manifest_verifies_clean() {
     }
 }
 
+#[test]
+fn a_stored_response_edited_under_a_rewritten_manifest_verifies_clean() {
+    // The README says that a stored response is not held to its leaf here,
+    // neither one kept whole nor what is left of a truncated one. The
+    // conformance bundle carries one of each.
+    let readme = std::fs::read_to_string("README.md").expect("read README.md");
+    assert!(
+        readme.contains("So does an edited `response_summary`"),
+        "README.md no longer says that an edited response verifies clean"
+    );
+    let cases: [(&str, Row); 2] = [
+        ("whole", |v| v["response_truncated"] == false),
+        ("truncated", |v| v["response_truncated"] == true),
+    ];
+    for (kept, row) in cases {
+        let tag = format!("response-{kept}");
+        let (r, cv) = edit_first_action(CONFORMANCE, &tag, "response_summary", row, |v| {
+            *v = serde_json::json!({ "edited_after_export": true });
+        });
+        assert!(
+            r.structural_passed(),
+            "{kept} (chain_version {cv}): leaves={:?} gaps={:?} manifest={:?}",
+            r.leaf_mismatches,
+            r.linkage_gaps,
+            r.manifest_problems
+        );
+    }
+}
+
 /// Copy `src`, apply `edit` to `column` of the first action row that `row`
 /// accepts and where `column` is not null, re-fix the manifest, and verify.
 /// Returns the report and the edited row's `chain_version` as it was before
