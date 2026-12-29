@@ -164,8 +164,8 @@ build from source at the same tag.
 ## Usage
 
 ```bash
-pylae chain export ./evidence     # on the Pylae host
-pylae-verify ./evidence           # anywhere
+pylae chain export --out ./evidence   # on the Pylae host
+pylae-verify ./evidence               # anywhere
 ```
 
 With a bundle of the same deployment that you kept from before, `--earlier` also says whether
