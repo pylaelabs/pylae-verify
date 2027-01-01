@@ -111,6 +111,23 @@ fn a_chain_recomputes_after_an_erasure_whatever_was_erased() {
     }
 }
 
+/// **Promise:** an erasure that left the salt behind, with which a candidate
+/// could still be confirmed, is not a finished one. The report names the column
+/// and does not repeat the salt.
+///
+/// **Kill mutation:** leave `commitment_salt` out of the columns an erasure
+/// clears.
+#[test]
+fn an_erased_action_that_keeps_its_salt_is_a_partial_erasure() {
+    let whole = deployment(5);
+    intact(&whole);
+    let salt = hex::encode(Chain::salt(ERASED));
+    let ran = verify(&whole.changing(ERASED, "commitment_salt", salt.clone().into()));
+    ran.concludes(1, "FAILED", "the salt left behind");
+    assert!(ran.stdout.contains("commitment_salt"), "{}", ran.stdout);
+    assert!(!ran.all().contains(&salt), "{}", ran.all());
+}
+
 /// **Promise:** what is written of an erased action serves its leaf only when
 /// its tombstone holds: with a tombstone that does not, the erasure and the leaf
 /// are both findings.

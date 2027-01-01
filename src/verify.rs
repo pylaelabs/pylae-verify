@@ -28,8 +28,8 @@ use crate::bundle::{ActionRow, BlockRow, Bundle, ErasureRow, EventRow, SnapshotR
 use crate::canonical::{canonical_json, canonical_params_hash, canonical_value_hash, sha256_hex};
 use crate::chain::{
     block_root, content_commitment, free_fingerprint, genesis_hash, normalize_timestamp,
-    tombstone_hash_of, ActionLeaf, ActionLeafV5, ErasureLeaf, EventLeaf, Format, ResponseLeaf,
-    SnapshotInputs,
+    tombstone_hash_of, uuid_bytes, ActionLeaf, ActionLeafV5, ErasureLeaf, EventLeaf, Format,
+    ResponseLeaf, SnapshotInputs,
 };
 use crate::records::{beside_allowed_actions, AllowedActions};
 
@@ -320,6 +320,13 @@ pub fn verify(b: &Bundle) -> Report {
     // is held to (spec §7): the collision is the finding.
     let mut doubled: BTreeSet<i64> = BTreeSet::new();
 
+    // Erasure lookup by the action it targets (tombstone resolution, spec §6).
+    let era_by_target: HashMap<&str, &ErasureRow> = b
+        .erasures
+        .iter()
+        .map(|e| (e.target_action_id.as_str(), e))
+        .collect();
+
     let mut seen_action_ids: HashSet<&str> = HashSet::new();
     for a in &b.actions {
         // Every lookup below keys actions by `id` (tombstones, snapshots);
@@ -335,6 +342,29 @@ pub fn verify(b: &Bundle) -> Report {
         if a.chain_version.is_none() && a.response_chain_version.is_none() {
             r.leaf_mismatches.push(format!(
                 "action {}: holds no leaf, neither its own slot nor a response's (spec §9)",
+                a.id
+            ));
+        }
+        // Format 5: the session a row names beside the one its leaf seals is
+        // that same session (spec §9).
+        if format == Format::Five && a.chain_version.is_some() && !names_its_own_session(a) {
+            r.leaf_mismatches.push(format!(
+                "action {}: session_id names another session than internal_session_id, the \
+                 one its leaf seals (spec §9)",
+                a.id
+            ));
+        }
+        // Format 5: an action that is not erased carries its salt, whatever it
+        // holds. The leaf may still recompute, when it was truncated, and one
+        // after an empty slot is not recomputed at all. A marker no erasure
+        // leaf goes with does not make it an erased one (spec §6).
+        if format == Format::Five
+            && a.chain_version.is_some()
+            && (a.redacted_marker_hash.is_none() || !era_by_target.contains_key(a.id.as_str()))
+            && salt_of(a).is_none()
+        {
+            r.leaf_mismatches.push(format!(
+                "action {}: not erased, and carries no {SALT} of 32 bytes in hex (spec §9)",
                 a.id
             ));
         }
@@ -408,13 +438,6 @@ pub fn verify(b: &Bundle) -> Report {
     let stored_by_cv: HashMap<i64, &str> = index
         .iter()
         .filter_map(|(cv, l)| l.stored_hash().map(|h| (*cv, h)))
-        .collect();
-
-    // Erasure lookup by the action it targets (tombstone resolution, spec §6).
-    let era_by_target: HashMap<&str, &ErasureRow> = b
-        .erasures
-        .iter()
-        .map(|e| (e.target_action_id.as_str(), e))
         .collect();
 
     // ── Chain walk: recompute every leaf and check linkage (spec §5, §10) ──
@@ -578,10 +601,8 @@ pub fn verify(b: &Bundle) -> Report {
         .iter()
         .filter(|a| a.redacted_marker_hash.is_some())
     {
-        let carried: Vec<(&str, [u64; 3])> = CLEARED_BY_ERASURE
-            .iter()
+        let carried: Vec<(&str, [u64; 3])> = cleared_by_erasure(format)
             .filter(|(column, _)| cleared_column(a, column).is_some())
-            .copied()
             .collect();
         if carried.is_empty() {
             continue;
@@ -899,6 +920,26 @@ pub fn verify(b: &Bundle) -> Report {
     r
 }
 
+/// Whether the session a row names, when it names one, is the one its leaf
+/// seals (spec §9, format 5): the same text, or the same UUID written another
+/// way. A row that names none says nothing to hold.
+fn names_its_own_session(a: &ActionRow) -> bool {
+    let Some(named) = &a.format_5.session_id else {
+        return true;
+    };
+    let sealed = a
+        .format_5
+        .internal_session_id
+        .as_ref()
+        .and_then(Value::as_str);
+    match (named.as_str(), sealed) {
+        (Some(named), Some(sealed)) => {
+            named == sealed || uuid_bytes(named).is_some_and(|id| Some(id) == uuid_bytes(sealed))
+        }
+        _ => false,
+    }
+}
+
 /// The tombstone an erasure row's own fields recompute to (spec §6) in a
 /// bundle of `format`, which is the one it stores when the row was not altered.
 pub(crate) fn recomputed_tombstone(format: Format, e: &ErasureRow) -> String {
@@ -933,6 +974,13 @@ pub(crate) const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
 /// candidate for an erased content can still confirm it.
 pub(crate) const SALT: &str = "commitment_salt";
 
+/// The columns an erasure clears in a bundle of `format`, each with the first
+/// producer version whose erasure clears it.
+fn cleared_by_erasure(format: Format) -> impl Iterator<Item = (&'static str, [u64; 3])> {
+    let salt = (format == Format::Five).then_some((SALT, [0, 0, 0]));
+    CLEARED_BY_ERASURE.into_iter().chain(salt)
+}
+
 /// The value an erased row still carries in `column`, if any.
 fn cleared_column<'a>(a: &'a ActionRow, column: &str) -> Option<&'a Value> {
     match column {
@@ -945,6 +993,7 @@ fn cleared_column<'a>(a: &'a ActionRow, column: &str) -> Option<&'a Value> {
         "prompt_name" => a.prompt_name.as_ref(),
         "security_flags" => a.security_flags.as_ref(),
         "response_hash" => a.response_hash.as_ref(),
+        SALT => a.format_5.commitment_salt.as_ref(),
         _ => None,
     }
 }

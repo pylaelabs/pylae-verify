@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::build::{
     call, deployment, Chain, ALLOWED, APPROVED, BLOCKED_OVER_STDIO, ERASED, OTHER_APPROVAL,
-    OTHER_SESSION, TRUNCATED, WITHOUT_PARAMS,
+    OTHER_SESSION, SESSION, TRUNCATED, WITHOUT_PARAMS,
 };
 use crate::{intact, verify};
 
@@ -95,6 +95,67 @@ fn the_id_of_an_action_cannot_be_changed_in_every_row_that_names_it() {
 #[test]
 fn the_session_of_an_action_cannot_be_changed() {
     every_change_is_found("internal_session_id", &[OTHER_SESSION.into(), Value::Null]);
+}
+
+/// **Promise:** a row that carries the session the client named carries the
+/// one the leaf seals, over HTTP, over stdio and after an erasure.
+///
+/// **Kill mutation:** drop the comparison of the two.
+#[test]
+fn the_session_a_row_names_beside_the_sealed_one_is_the_same_session() {
+    let whole = deployment(5);
+    intact(&whole);
+    for (action, slot) in ACTIONS {
+        for named in [OTHER_SESSION, "not a session"] {
+            verify(&whole.changing(slot, "session_id", named.into())).concludes(
+                1,
+                "FAILED",
+                &format!("the action {action} naming the session {named:?}"),
+            );
+        }
+    }
+}
+
+/// **Promise:** both changed together to another session are found too, and so
+/// is a named session where the leaf seals that there is none.
+#[test]
+fn a_session_named_where_none_is_sealed_is_found() {
+    let whole = deployment(5);
+    intact(&whole);
+    let both = whole
+        .changing(ALLOWED, "session_id", OTHER_SESSION.into())
+        .changing(ALLOWED, "internal_session_id", OTHER_SESSION.into());
+    verify(&both).finds_the_leaf(ALLOWED, "both sessions changed to the same one");
+
+    let mut none = call();
+    none.internal_session = None;
+    none.session = None;
+    let mut c = Chain::new(5);
+    let slot = c.action(&none);
+    intact(&c);
+    verify(&c.changing(slot, "session_id", SESSION.into())).concludes(
+        1,
+        "FAILED",
+        "a session named beside none",
+    );
+}
+
+/// **Outside the promise, and held as such:** the same session written another
+/// way is the same session, and emptying what the client named is not seen. The
+/// sealed session is still there.
+#[test]
+fn the_named_session_may_be_spelled_another_way_or_emptied_unseen() {
+    let whole = deployment(5);
+    let shouted = SESSION.to_uppercase();
+    assert_ne!(shouted, SESSION);
+    for (case, value) in [("in upper case", json!(shouted)), ("emptied", Value::Null)] {
+        verify(&whole.changing(ALLOWED, "session_id", value)).concludes(0, "OK", case);
+    }
+    verify(&whole.changing(BLOCKED_OVER_STDIO, "session_id", SESSION.into())).concludes(
+        0,
+        "OK",
+        "the sealed session, named over stdio",
+    );
 }
 
 /// **Promise:** the MCP version negotiated for the session is sealed.

@@ -1,6 +1,7 @@
 //! What evidence format 5 asks for where the leaf alone does not show it: the
-//! format declared beside files of a shape this version does not know, and a
-//! call whose parameters were changed before they were sent.
+//! salt a row carries until its action is erased, the format declared
+//! beside files of a shape this version does not know, and a call whose
+//! parameters were changed before they were sent.
 
 #[allow(dead_code)]
 #[path = "evidence_format_5/build.rs"]
@@ -10,7 +11,7 @@ use std::ffi::OsStr;
 use std::process::Command;
 
 use build::{call, write_files, Chain};
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn run<S: AsRef<OsStr>>(args: &[S]) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_pylae-verify"))
@@ -26,6 +27,46 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> (Option<i32>, String) {
 
 fn verify(c: &Chain) -> (Option<i32>, String) {
     run(&[c.write().path()])
+}
+
+#[track_caller]
+fn names_the_missing_salt(c: &Chain, slot: i64) {
+    let (code, report) = verify(c);
+    assert_eq!(code, Some(1), "{report}");
+    let line = format!(
+        "action {}: not erased, and carries no commitment_salt",
+        Chain::id(slot)
+    );
+    assert!(report.contains(&line), "{report}");
+}
+
+/// **Promise:** a truncated action with no trace, whose leaf is fed by the
+/// commitment its row writes and recomputes without the salt, does not pass
+/// without it.
+///
+/// **Kill mutation:** leave the salt to the recomputation of the leaf.
+#[test]
+fn a_truncated_action_without_its_salt_does_not_pass() {
+    let mut truncated = call();
+    truncated.truncated = true;
+    truncated.trace = None;
+    let mut c = Chain::new(5);
+    let slot = c.action(&truncated);
+    assert_eq!(verify(&c).0, Some(0), "before any change");
+    names_the_missing_salt(&c.changing(slot, "commitment_salt", Value::Null), slot);
+}
+
+/// **Promise:** the leaf after a slot no leaf holds is not recomputed, and an
+/// action there without its salt is a discrepancy all the same, and not a gap.
+#[test]
+fn an_action_without_its_salt_after_an_empty_slot_is_not_a_gap() {
+    let mut c = Chain::new(5);
+    c.filler();
+    let lost = c.filler();
+    let slot = c.action(&call());
+    c.lose(lost);
+    assert_eq!(verify(&c).0, Some(3), "a gap and nothing else");
+    names_the_missing_salt(&c.changing(slot, "commitment_salt", Value::Null), slot);
 }
 
 /// **Promise:** a format this version does not read is said also where

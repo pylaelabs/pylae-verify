@@ -1,4 +1,5 @@
-//! Columns only evidence format 5 reads. In a bundle of format 4 no check reads
+//! Columns only evidence format 5 reads, and what it holds an action to when
+//! its row says that it was erased. In a bundle of format 4 no check reads
 //! those columns, and nothing written in one changes how the bundle is read;
 //! nor does any name inside a value both formats seal.
 
@@ -110,4 +111,36 @@ fn a_member_name_the_json_library_uses_is_a_name_like_any_other() {
         let (code, report) = verify(c.write().path());
         assert_eq!(code, Some(0), "format {format}: {report}");
     }
+}
+
+/// An action with no content at all: no parameters and no trace. Nothing its
+/// leaf folds is recomputed from the salt.
+fn an_action_without_content() -> (Chain, i64) {
+    let mut empty = call();
+    empty.params = None;
+    empty.trace = None;
+    let mut c = Chain::new(5);
+    let slot = c.action(&empty);
+    (c, slot)
+}
+
+/// **Promise:** a row marked as erased that no erasure of the chain targets is
+/// not an erased action (spec §6): the marker does not excuse it from its salt
+/// (spec §9), and beside the salt it is a partial erasure.
+///
+/// **Kill mutation:** take the marker alone as the word that it was erased.
+#[test]
+fn a_marker_with_no_erasure_does_not_excuse_an_action_from_its_salt() {
+    let (mut c, slot) = an_action_without_content();
+    assert_eq!(verify(c.write().path()).0, Some(0), "before any change");
+
+    c.row(slot)["redacted_marker_hash"] = "ab".repeat(32).into();
+    let (code, report) = verify(c.write().path());
+    assert_eq!(code, Some(1), "beside the salt: {report}");
+    assert!(report.contains("a partial erasure"), "{report}");
+
+    c.row(slot)["commitment_salt"] = Value::Null;
+    let (code, report) = verify(c.write().path());
+    assert_eq!(code, Some(1), "without the salt: {report}");
+    assert!(report.contains("carries no commitment_salt"), "{report}");
 }
