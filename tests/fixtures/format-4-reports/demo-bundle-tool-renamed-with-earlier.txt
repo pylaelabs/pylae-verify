@@ -1,0 +1,33 @@
+1
+exported by Pylae 0.2.1
+leaves: 65 (actions 50, responses 0, erasures 13, events 2) · blocks: 2 · snapshots: 0 · config artifacts: 4
+
+Level 1 — structural (keyless):
+  [ok]   genesis
+  [ok]   bundle manifest (SHA-256 of every file)
+  [ok]   chain linkage (no gaps)
+  [FAIL] leaf recomputation (all leaves re-hash)
+           - chain_version 2 (action): recomputed hash != stored
+  [ok]   Merkle blocks (roots + actions_count binding)
+  [note] blocks.jsonl is not in ascending block_number order (spec §9 has the producer write it unique and ascending): verified in that order
+  [ok]   tombstone consistency (GDPR erasure)
+  [ok]   forensic snapshots (inputs recompute their hash)
+  [ok]   config anchors (content-addressed)
+  [ok]   config anchors named by the chain: 2, 0 without a row (spec §9.2)
+  [note] allowed actions in this bundle's sealed blocks: 39, by the records the rows hold for each — as the rows state it; Level 1 concludes FAILED: it has not shown the bundle consistent, and never shows who wrote it (spec §10)
+           - more than one record: 0
+           - none of these records: 39, at slots 2, 4–5, 7–28, 31–35, 37–42, 46–47, 49; this note does not say what became of each
+           - outside every sealed block of this bundle, so not counted above: 0
+
+Level 2 — attribution (authorship / anti-operator tamper):
+  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)
+
+Comparison with an earlier bundle:
+  exported by Pylae 0.2.1 at 2026-10-08T08:59:58.589785500+00:00
+  SHA-256 of its MANIFEST.json: 4e202371e9b7e8092a9ad59e2df5d5d710487dc354d8b2521edfddaa1bba5954
+  rows compared: 71 (actions 50, events 2, erasures 13, snapshots 0, blocks 2, config artifacts 4), up to slot 65
+  [ok]   the earlier bundle on its own, Level 1: no discrepancy
+  [FAIL] actions: tool_name changed — 1 row(s), slot(s) 2
+  [note] identity.json and REPORT.md are not compared
+
+RESULT: FAILED — this bundle is not intact: 1 discrepancy(ies); of the 71 row(s) of the earlier bundle, 0 missing and 1 changed.

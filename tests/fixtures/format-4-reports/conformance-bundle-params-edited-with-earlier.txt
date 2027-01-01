@@ -1,0 +1,33 @@
+1
+exported by Pylae 0.2.4
+leaves: 17 (actions 3, responses 3, erasures 0, events 11) · blocks: 1 · snapshots: 3 · config artifacts: 4
+
+Level 1 — structural (keyless):
+  [ok]   genesis
+  [ok]   bundle manifest (SHA-256 of every file)
+  [ok]   chain linkage (no gaps)
+  [FAIL] leaf recomputation (all leaves re-hash)
+           - chain_version 1 (action): recomputed hash != stored
+  [ok]   Merkle blocks (roots + actions_count binding)
+  [ok]   tombstone consistency (GDPR erasure)
+  [ok]   forensic snapshots (inputs recompute their hash)
+  [ok]   config anchors (content-addressed)
+  [ok]   config anchors named by the chain: 2, 0 without a row (spec §9.2)
+  [note] allowed actions in this bundle's sealed blocks: 3, by the records the rows hold for each — as the rows state it; Level 1 concludes FAILED: it has not shown the bundle consistent, and never shows who wrote it (spec §10)
+           - a response leaf, the server's or Pylae's, and nothing else (matched by row, which no leaf seals): 2
+           - more than one record: 0
+           - none of these records: 1, at slot 5; this note does not say what became of it
+           - outside every sealed block of this bundle, so not counted above: 0
+
+Level 2 — attribution (authorship / anti-operator tamper):
+  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)
+
+Comparison with an earlier bundle:
+  exported by Pylae 0.2.4 at 2026-11-27T12:37:42.224746+00:00
+  SHA-256 of its MANIFEST.json: 2f483d646bc03fc557b323710e165a2038d9f3dc3d6a051e9c4da64e3f8d0229
+  rows compared: 23 (actions 4, events 11, erasures 0, snapshots 3, blocks 1, config artifacts 4), up to slot 17
+  [ok]   the earlier bundle on its own, Level 1: no discrepancy
+  [FAIL] actions: request_params changed — 1 row(s), slot(s) 1
+  [note] identity.json and REPORT.md are not compared
+
+RESULT: FAILED — this bundle is not intact: 1 discrepancy(ies); of the 23 row(s) of the earlier bundle, 0 missing and 1 changed.

@@ -1,0 +1,27 @@
+3
+exported by Pylae 0.2.4
+leaves: 16 (actions 3, responses 3, erasures 0, events 10) · blocks: 1 · snapshots: 3 · config artifacts: 4
+
+Level 1 — structural (keyless):
+  [ok]   genesis
+  [ok]   bundle manifest (SHA-256 of every file)
+  [gap]  chain linkage: slots no leaf holds — gaps at Level 1, not threaded (spec §10)
+           - chain_version 7: no predecessor at 6
+  [gap]  leaf recomputation (all leaves re-hash)
+           - chain_version 7 (event): no predecessor at 6: not recomputed
+  [gap]  Merkle blocks (roots + actions_count binding): sealed block(s) 1 hold a slot no leaf holds, their roots not judged (spec §10)
+  [note] block 1: slot(s) 6 in its range hold no leaf: the block is not intact, and its root is not judged (spec §10)
+  [ok]   tombstone consistency (GDPR erasure)
+  [ok]   forensic snapshots (inputs recompute their hash)
+  [ok]   config anchors (content-addressed)
+  [ok]   config anchors named by the chain: 2, 0 without a row (spec §9.2)
+  [note] allowed actions in this bundle's sealed blocks: 3, by the records the rows hold for each — as the rows state it; Level 1 concludes GAPS: it has not shown the bundle consistent throughout, and never shows who wrote it (spec §10); what it could not check is listed above
+           - a response leaf, the server's or Pylae's, and nothing else (matched by row, which no leaf seals): 2
+           - more than one record: 0
+           - none of these records: 1, at slot 5; this note does not say what became of it
+           - outside every sealed block of this bundle, so not counted above: 0
+
+Level 2 — attribution (authorship / anti-operator tamper):
+  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)
+
+RESULT: GAPS — no discrepancy found, and 1 gap(s) — slots no leaf holds — leave linkage unproven across them; sealed block(s) 1 hold a slot no leaf holds, their roots not judged. Whether something explains them is a Level 2 question (spec §10).

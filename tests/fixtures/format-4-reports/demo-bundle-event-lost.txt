@@ -1,0 +1,26 @@
+3
+exported by Pylae 0.2.1
+leaves: 64 (actions 50, responses 0, erasures 13, events 1) · blocks: 2 · snapshots: 0 · config artifacts: 4
+
+Level 1 — structural (keyless):
+  [ok]   genesis
+  [ok]   bundle manifest (SHA-256 of every file)
+  [gap]  chain linkage: slots no leaf holds — gaps at Level 1, not threaded (spec §10)
+           - chain_version 65: no predecessor at 64
+  [gap]  leaf recomputation (all leaves re-hash)
+           - chain_version 65 (event): no predecessor at 64: not recomputed
+  [ok]   Merkle blocks (roots + actions_count binding)
+  [note] blocks.jsonl is not in ascending block_number order (spec §9 has the producer write it unique and ascending): verified in that order
+  [ok]   tombstone consistency (GDPR erasure)
+  [ok]   forensic snapshots (inputs recompute their hash)
+  [ok]   config anchors (content-addressed)
+  [ok]   config anchors named by the chain: 2, 0 without a row (spec §9.2)
+  [note] allowed actions in this bundle's sealed blocks: 39, by the records the rows hold for each — as the rows state it; Level 1 concludes GAPS: it has not shown the bundle consistent throughout, and never shows who wrote it (spec §10); what it could not check is listed above
+           - more than one record: 0
+           - none of these records: 39, at slots 2, 4–5, 7–28, 31–35, 37–42, 46–47, 49; this note does not say what became of each
+           - outside every sealed block of this bundle, so not counted above: 0
+
+Level 2 — attribution (authorship / anti-operator tamper):
+  [skip] requires the per-deployment seed; not verifiable by a third party (spec §8, §10)
+
+RESULT: GAPS — no discrepancy found, and 1 gap(s) — slots no leaf holds — leave linkage unproven across them. Whether something explains them is a Level 2 question (spec §10).
