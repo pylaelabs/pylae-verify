@@ -10,6 +10,7 @@
 mod build;
 
 mod declared_format;
+mod event_types;
 mod salted_content;
 mod sealed_fields;
 mod signed_blocks;
