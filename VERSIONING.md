@@ -5,19 +5,25 @@ Three things carry a version, and they move independently.
 | What | Where it is written | Current |
 |---|---|---|
 | The evidence format specification | header of [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) | 0.3 (draft) |
-| Each cryptographic construction | its domain separator, spec §3 (`pylae:chain_hash:v4`, `pylae:genesis:v2`, …) | per construction |
+| Each cryptographic construction | its domain separator, spec §3 (`pylae:chain_hash:v4` and `pylae:chain_hash:v5`, `pylae:genesis:v2`, …) | per construction |
+| The evidence format of a bundle | `evidence_format` in its `identity.json`, spec §9; none declared is format 4 | 4 and 5 are read |
 | This tool | `Cargo.toml`, printed by `pylae-verify --version` | 0.2.0 |
 
 `pylae-verify --version` prints the tool version and the spec version it implements. A
 test (`tests/spec.rs`) reads the header of the vendored spec and fails if the two disagree,
-and reproduces the §2.3 conformance vector from the document text rather than from a copy.
+and reproduces the conformance vectors of §2.3 and §11.2 from the document text rather than
+from a copy.
 
 ## What a bundle does and does not say about its format
 
-A bundle carries **no format-version field**. `identity.json` and `MANIFEST.json` carry
-`tool_version`, which is the version of the Pylae product that exported it, not the version
-of this specification. Per spec §11, a verifier selects each construction by the persisted
-version or kind, never by guessing.
+A bundle of evidence format 5 declares it: `identity.json` carries `"evidence_format": 5`.
+One that declares nothing is of format 4, the only one there was before the field existed.
+The format says which construction builds the action, erasure and response leaves and the
+tombstone (spec §3); it is not the version of this specification, and neither is
+`tool_version`, which `identity.json` and `MANIFEST.json` carry and which is the version of
+the Pylae product that exported the bundle. Per spec §11, a verifier selects each
+construction by the persisted version or kind, never by guessing, and never tries a second
+construction where the first does not recompute.
 
 What this build does with input it was not written for:
 
@@ -28,7 +34,10 @@ What this build does with input it was not written for:
 | An `event_type` whose payload it does not interpret | hashed as part of the leaf, not interpreted | spec §9, `events.jsonl` |
 | A record beside an allowed action (spec §9.3) that names no action of the bundle | hashed as any leaf; counted beside no action, and not a failure | spec §10 |
 | A `config_archive.jsonl` row of unknown `kind` | reported as a note (`unknown config kind`), not a failure; a name repeated in an object of its `content`, when that is JSON, leaves the bundle unreadable, exit 2 | `src/verify.rs`, spec §9 |
-| A leaf produced under a domain separator other than the one in §3 | leaf recomputation fails; the bundle is reported **not intact** | spec §11 |
+| An `identity.json` that declares an evidence format other than 4 or 5 | not verified: exit 2, with the format it declares and the ones this version reads; it is not called altered, and nothing else of it is judged | spec §9 |
+| An `evidence_format` that is not an integer of 64 bits | `identity.json` is unreadable, exit 2 | spec §9 |
+| A leaf produced under a domain separator other than the one §3 gives for the format the bundle declares | leaf recomputation fails; the bundle is reported **not intact** | spec §11 |
+| A `signature` on a block of a bundle of format 4 | not read: format 4 has none, and with `--key` the result is `UNSIGNED` | spec §7.1 |
 | `blocks.jsonl` out of ascending `block_number` order | verified in ascending order; a note | spec §9 |
 | A `block_number` two rows of `blocks.jsonl` hold | a discrepancy, named as such | spec §9 |
 | A `MANIFEST.json` entry naming anything but one of the files spec §9 lists, or naming `MANIFEST.json` itself | a discrepancy; nothing is opened for it | spec §9.1 |
@@ -42,8 +51,9 @@ What this build does with input it was not written for:
 | A sealed block with a slot of its range no leaf holds | a gap, the block named and its root not judged; exit 3 when nothing else is wrong | spec §10 |
 | An erased row still carrying a column the exporting version did not yet clear | a note, not a failure | spec §6 |
 
-The row on a domain separator is a limit of the current format: this verifier cannot tell a leaf built with a
-newer construction from a tampered one. Both fail.
+A bundle that declares a newer format is told apart from an altered one: this verifier says
+that it cannot verify it. A leaf built with another construction than the one of the format
+its bundle declares is not: it fails like a tampered one.
 
 ## The policy
 
@@ -76,7 +86,11 @@ newer construction from a tampered one. Both fail.
   exit codes say with it — `1` also when a row of the earlier bundle is missing or changed,
   or that bundle is not intact, `2` also when it could not be read, and `3` of the later
   bundle alone;
-- the spec versions it implements.
+- the option `--key <public-key>`: its name, the value it takes, and what the exit codes say
+  with it — `1` also when a block signature does not verify with the key, or a block has
+  none after one that carries one, `2` also when its value is not a public key, and `3`
+  also when no block carries a signature, which goes before the gaps;
+- the spec versions and the evidence formats it reads.
 
 The human-readable report text is **not** a stable interface; scripts should read the exit
 code.

@@ -6,8 +6,9 @@ or binary.**
 Pylae is a closed-source governance proxy for MCP/AI agents. Its audit evidence is exported
 as a bundle (`pylae chain export`). `pylae-verify` re-checks that bundle using the published
 [evidence format specification](./docs/EVIDENCE-FORMAT.md) and SHA-256, and tells you what
-it could and could not establish. It is written for auditors, DPOs and security reviewers,
-and is Apache-2.0.
+it could and could not establish. It reads evidence formats 4 and 5, and says which one it
+read; every Pylae release up to 0.2.7 exports format 4. It is written for auditors, DPOs and
+security reviewers, and is Apache-2.0.
 
 ## Try it
 
@@ -86,11 +87,22 @@ not its stored hash.
 
 An edit to a column no leaf commits passes instead. An action row carries the fields its leaf
 folds (spec §5.1) and operational columns beside them, which spec §9 tells a verifier to
-ignore. Change `resource_uri`, `session_id`, `model_id`, `evaluation_trace` or `latency_us`,
-rewrite the manifest, and the bundle verifies clean. The test
+ignore. In this bundle, which is of evidence format 4, change `resource_uri`, `session_id`,
+`model_id`, `evaluation_trace` or `latency_us`, rewrite the manifest, and the bundle verifies
+clean. The test
 `an_operational_column_edited_under_a_rewritten_manifest_verifies_clean` does that, and
 `a_committed_field_edited_under_a_rewritten_manifest_fails` checks the opposite for every
 field §5.1 folds.
+
+Evidence format 5 seals more. Its action leaf also folds the action's `id`, the session Pylae
+minted for it, the MCP version of that session, the approval that let the call through, and
+commitments to the parameters left to send and to `evaluation_trace`; and a `session_id` that
+names another session than the sealed one is a discrepancy. So in a bundle of format 5 an
+edited `evaluation_trace` no longer passes, nor a `session_id` changed to another session;
+emptying `session_id` still does, and so do edits to `resource_uri`, `model_id` and
+`latency_us`. Format 5 also keeps a commitment under a salt where format 4
+keeps a bare hash of the parameters and of the response, and an erasure clears the salt
+(spec §2.2, §6).
 
 ## What each check establishes, and what it does not
 
@@ -105,13 +117,14 @@ own, not the format's, and it runs only with `--earlier`.
 | **Bundle manifest** (§9.1) | every file matches the SHA-256 and size in `MANIFEST.json`, every file the export always writes is listed, and a `snapshots.jsonl` on disk is listed; `identity.json` names the manifest's `tool_version` (§9). Only the files §9 lists are opened: an entry naming any other path is a discrepancy, and nothing is opened for it. A bundle folder that is a link, or one of the files §9 lists that is a link or not a regular file, leaves the bundle unreadable (exit 2); a bundle copied as links reads once copied as files, with `cp -rL` on Unix or `robocopy /E` on Windows | anything, if the editor also rewrote the manifest. The manifest is not signed, and neither is `identity.json`: an editor who rewrites both keeps them in step. |
 | **Genesis** (§4) | the chain starts at the genesis hash of the deployment fingerprint in `identity.json` or, when a `chain.identity_upgraded` leaf records that the deployment moved to that fingerprint from Free, at that of the Free fingerprint, which is recomputed from the `instance_id` in `identity.json`; the report then names that leaf, and says that the chain began on Free only when its first leaf links there | that `identity.json` names the deployment you think it does, or who wrote the record of the move: a record added to a chain that began on Free, naming whatever fingerprint `identity.json` is rewritten to declare, passes, with `--earlier` too. A chain that began on Free and moved to Pro is reported as not intact, even when it is whole, if `identity.json` does not carry the `instance_id` it began under. |
 | **Chain linkage** (§5, §10) | each leaf's predecessor is the leaf before it, back to genesis. A slot no leaf holds is reported as a **gap**: not threaded, and not a discrepancy, because only Level 2 can tell whether a signed record explains it. A `proxy.chain_gap` leaf that recomputes may claim such a slot; its claim, read without its signature, locates a leaf beside the slot that is not what the claim says, and a claim with no `prev_hash`, as producers before product version 0.2.2 wrote them, is noted. A claim is read only from a leaf above the slot it names (§9.3, §10, the MAY) | that the whole chain was not rebuilt from scratch. Every hash here is keyless, so anyone who can rewrite the rows can recompute all of them. A claim proves nothing at this level: the slot stays a gap. |
-| **Leaf recomputation** (§5) | every action, erasure, event and response leaf re-hashes from its row, and an action row with no slot of its own carries only its response leaf (§9); a leaf with no predecessor to recompute against is named as not recomputed, never counted as passing | the truth of what a row records, or anything its leaf does not fold. A leaf commits the fields spec §5 lists, not the row as written: an action row's operational columns, such as `session_id` or `model_id`, verify clean after an edit under a rewritten manifest. So does an edited `response_summary`, the stored response: its leaf commits `response_raw_hash`, and `pylae-verify` does not hold one to the other. `pylae chain export` does, beside both levels, for a response that was not truncated; what the row keeps of a truncated one is checked by neither. |
+| **Leaf recomputation** (§5) | every action, erasure, event and response leaf re-hashes from its row, by the constructions of the evidence format the bundle declares (§3, §9), and an action row with no slot of its own carries only its response leaf (§9); a leaf with no predecessor to recompute against is named as not recomputed, never counted as passing. In format 5, an action that is not erased and carries no salt is a discrepancy, and so is a `session_id` that names another session than the sealed one | the truth of what a row records, or anything its leaf does not fold. A leaf commits the fields spec §5 lists, not the row as written: an action row's operational columns, such as `model_id`, and in format 4 `session_id`, verify clean after an edit under a rewritten manifest. So does an edited `response_summary`, the stored response: its leaf commits `response_raw_hash`, and `pylae-verify` does not hold one to the other. `pylae chain export` does, beside both levels, for a response that was not truncated; what the row keeps of a truncated one is checked by neither. |
 | **Merkle blocks** (§7) | each sealed block's root recomputes from its leaves and is bound to `actions_count`; blocks link to each other; a sealed block with a slot of its range that no leaf holds is a gap, named: not intact, and its root not judged, since whether the lost leaf entered it the evidence does not say (§10); a block number two rows hold fails, and a `blocks.jsonl` out of ascending order is a note; a header holding a number or a slot outside 1 to 2^53 − 1, or a range that ends before it starts, is reported and never read as a bound. A block's leaves are read by the rows its range holds, so a forged range costs what the bundle does; `identity.json`'s `last_sealed_version` is the highest slot a block reaches (§9) | that the blocks match any copy you received earlier: that is what `--earlier` compares. Dropping blocks from the end is seen only while `identity.json` is not rewritten too. |
-| **Tombstones** (§6) | each GDPR erasure's `tombstone_hash` recomputes and matches the `redacted_marker_hash` on the action it erased; an erased action without that marker is reported; an erased row that still carries a column the erasure clears is a partial erasure, reported as a note when the Pylae version that exported the bundle predates clearing that column | the erased content. It is gone by design, and only its hash commitment remains. The check runs from each erasure to its action, not the other way round. |
+| **Tombstones** (§6) | each GDPR erasure's `tombstone_hash` recomputes and matches the `redacted_marker_hash` on the action it erased; an erased action without that marker is reported; an erased row that still carries a column the erasure clears, in format 5 the salt of its commitments among them, is a partial erasure, reported as a note when the Pylae version that exported the bundle predates clearing that column | the erased content. It is gone by design, and only its hash commitment remains. The check runs from each erasure to its action, not the other way round: in format 4 a marker added to a row that no erasure targets can pass. In format 5 it does not on a row with an action leaf, which without its salt is reported as not erased, and with it as a partial erasure. |
 | **Forensic snapshots** (§2.2, §9) | each `snapshot_hash` recomputes from the six inputs the bundle ships | that the inputs were right when they were captured. The action leaf commits to the snapshot's *hash*, so an edited input is invisible to the leaf check. The test `editing_a_snapshot_input_is_caught_only_by_the_snapshot_recompute` shows that this check catches it. |
 | **Config anchors** (§9.2) | every archived config (effective rules, CVE feed, rule manifest as payload or JWS) re-hashes to its own address, and the anchors come from a `compliance.config_active` leaf in the chain (its signature is Level 2 material and is not checked here), so a dropped archive row is reported | completeness. An anchored hash with no row is reported as a note, not a failure (spec §9.2). Tool pins are not exported; the rule-set fingerprints a demoted pin names are anchors too, and a missing one is reported like the others. |
-| **Records beside an allowed action** (§9.3, §10), a note | which records the rows hold for each allowed action in a sealed block: its response leaf, or an event that says its delivery is uncertain, its response was not sealed, or its request was not sent. It counts the actions with none and with more than one, gives their slots, and says how many allowed actions are in no block. The verdict and the exit code do not depend on it | what became of a call. An action with none of these records may have been sent and answered, and a response leaf does not say whether the server or Pylae answered. No leaf seals which action a response belongs to, and a response-not-sealed event names a slot, which another row may hold when the action's own was never written. The note is worth no more than what Level 1 concluded, which its first line says. |
-| **An earlier bundle** (`--earlier`) | every row of a bundle you kept is in this one, in the six `.jsonl` files, and every column of it says the same, sealed by a leaf or not. A row that differs and holds a value that cannot be read, such as a number no double has, counts as changed. What Pylae writes to an action after storing it is a note, with the slots, and not a change: for a call that was let through, its response, if it had none, and PII types and security flags, merged into the ones it had; the settlement of a cost it had reserved; and an erasure that this bundle carries and whose tombstone recomputes, which clears nine columns once (spec §6). The earlier bundle goes through Level 1 on its own, in one line | who changed a row, or why: a database put back from a backup lacks rows too. Nor that Pylae made a write that is a note: one made by hand in the same form is the same note, with the same exit code. `REPORT.md` and `identity.json` are not compared, and the report says so. A column this version does not know is not judged, and is named only when its row differs. Nothing is said of a slot that is a gap in the earlier bundle. |
+| **Records beside an allowed action** (§9.3, §10), a note | which records the rows hold for each allowed action in a sealed block: its response leaf, or an event that says its delivery is uncertain, its response was not sealed, or its request was not sent. It counts the actions with none and with more than one, gives their slots, and says how many allowed actions are in no block. The verdict and the exit code do not depend on it | what became of a call. An action with none of these records may have been sent and answered, and a response leaf does not say whether the server or Pylae answered. In format 4 no leaf seals which action a response belongs to; in format 5 the action leaf and the response leaf both seal the action's `id`. In both, a response-not-sealed event names a slot, which another row may hold when the action's own was never written. The note is worth no more than what Level 1 concluded, which its first line says. |
+| **Block signatures** (`--key`, §7.1), format 5 | with the public key of the deployment, which you got from it by another way than the bundle: each signature a block carries verifies with that key, over the block's number, range, count, root, link to the block before and last leaf hash; no block lacks one after a block that carries one; and which slots hold a leaf a signature covers, and which are under none. A signature covers the leaves that recompute back from the last slot of its block, through the blocks before it, as far as slot 1 when no slot is empty | anything against whoever holds the deployment's host secret, the operator included, who can sign any chain; anything about the leaves after the last signed block, or about blocks missing from the end; or anything across a slot no leaf holds: a signature covers neither the leaf after it nor those before it. A deployment with no host secret signs nothing, and a bundle of format 4 has no signature: with a key the result is then `UNSIGNED`, exit 3. Without `--key` no signature is judged, and a chain rebuilt whole passes, as it always has. |
+| **An earlier bundle** (`--earlier`) | every row of a bundle you kept is in this one, in the six `.jsonl` files, and every column of it says the same, sealed by a leaf or not. A row that differs and holds a value that cannot be read, such as a number no double has, counts as changed. What Pylae writes to an action after storing it is a note, with the slots, and not a change: for a call that was let through, its response, if it had none, and PII types and security flags, merged into the ones it had; the settlement of a cost it had reserved; and an erasure that this bundle carries and whose tombstone recomputes, which clears nine columns once, and in format 5 the salt with them (spec §6). The earlier bundle goes through Level 1 on its own, in one line | who changed a row, or why: a database put back from a backup lacks rows too. Nor that Pylae made a write that is a note: one made by hand in the same form is the same note, with the same exit code. `REPORT.md` and `identity.json` are not compared, and the report says so. A column this version does not know is not judged, and is named only when its row differs. Nothing is said of a slot that is a gap in the earlier bundle. |
 
 ## What it does not do
 
@@ -179,12 +192,23 @@ pylae-verify --earlier ./evidence-kept ./evidence
 The option goes before or after the folder, once, and takes the argument after it as it is.
 After `--` there are no options.
 
-| Exit code | Meaning | With `--earlier` |
-|---|---|---|
-| `0` | structural verification passed, or `--help` / `--version` asked for | the bundle passed, and no row of the earlier one is missing or changed, other than as the notes say |
-| `1` | a discrepancy was found; the report names it | also when a row of the earlier bundle is missing or changed, or that bundle is not intact |
-| `2` | usage error, or the bundle could not be read | also when the earlier bundle could not be read |
-| `3` | no discrepancy, and slots no leaf holds remain — gaps that leave linkage unproven across them, or a sealed block whose root is then not judged: neither passed nor failed (spec §10) | the same, of the later bundle; a gap in the earlier one is a note |
+With the public key of the deployment, `--key` also checks the signatures its blocks carry,
+in a bundle of evidence format 5, and says which slots they cover:
+
+```bash
+pylae-verify --key <64 hexadecimal digits> ./evidence
+```
+
+Get the key from the deployment by another way than the bundle, and before you need it: a
+key that comes with the evidence proves nothing. `--key` goes once, like `--earlier`, and
+with it too: the key is then held to the bundle verified, not to the earlier one.
+
+| Exit code | Meaning | With `--earlier` | With `--key` |
+|---|---|---|---|
+| `0` | structural verification passed, or `--help` / `--version` asked for | the bundle passed, and no row of the earlier one is missing or changed, other than as the notes say | the bundle passed, and every signature its blocks carry verifies; the report says which slots they cover |
+| `1` | a discrepancy was found; the report names it | also when a row of the earlier bundle is missing or changed, or that bundle is not intact | also when a signature does not verify with the key, or a block has none after one that carries one |
+| `2` | usage error, or the bundle could not be read, or it declares an evidence format this version does not read: it says so, and not that the bundle was altered | also when the earlier bundle could not be read, or declares such a format | also when what follows `--key` is not a public key |
+| `3` | no discrepancy, and slots no leaf holds remain — gaps that leave linkage unproven across them, or a sealed block whose root is then not judged: neither passed nor failed (spec §10) | the same, of the later bundle; a gap in the earlier one is a note | also when no block carries a signature, so nothing was checked against the key: `UNSIGNED`, which goes before the gaps |
 
 Scripts should read the exit code. The report text is not a stable interface.
 
@@ -193,14 +217,16 @@ Scripts should read the exit code. The report text is not a stable interface.
 [`docs/EVIDENCE-FORMAT.md`](./docs/EVIDENCE-FORMAT.md) is the contract. It is currently
 **version 0.3, draft**. `pylae-verify --version` prints the spec version this build
 implements. [`tests/spec.rs`](./tests/spec.rs) fails if that version differs from the
-document's header, and it recomputes the §2.3 conformance vector from the document text.
+document's header, and it recomputes the conformance vectors of §2.3 and §11.2 from the
+document text.
 Spec §11 states that an implementation which cannot reproduce §2.3 is not conformant.
 
 How the spec, the constructions and this tool are versioned, and what this build does with
 input from a newer format, is in [`VERSIONING.md`](./VERSIONING.md).
 
 The spec is meant for anyone who wants to write another verifier. This one depends on
-`sha2`, `serde`, `serde_json` and `hex` ([`Cargo.toml`](./Cargo.toml)) and on no Pylae crate.
+`sha2`, `serde`, `serde_json`, `hex` and, for `--key`, `ed25519-dalek`
+([`Cargo.toml`](./Cargo.toml)), and on no Pylae crate.
 
 ## Test fixtures
 
@@ -211,7 +237,9 @@ producer left, which every later release of this tool must still read. It covers
 action leaves, 13 erasures, a signed event leaf and sealed blocks. Its archived CVE feed
 (`config_archive.jsonl`, kind `cve_feed`) is the placeholder list Pylae 0.2.1 shipped: all but
 one of its entries name an advisory that does not exist or that concerns other software.
-`conformance-bundle` is regenerated from the producer's tree:
+`conformance-bundle` is regenerated from the producer's tree. Both are of evidence format 4.
+The bundles of format 5 the tests read are built by the tests themselves, leaf by leaf from
+the specification, and spec §11.2 publishes a vector of that format.
 
 ```bash
 # in the Pylae core repo
