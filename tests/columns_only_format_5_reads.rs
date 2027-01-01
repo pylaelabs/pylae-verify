@@ -88,6 +88,7 @@ fn a_column_of_format_5_that_cannot_be_read_does_not_pass() {
     for (file, column) in [
         ("actions.jsonl", "internal_session_id"),
         ("actions.jsonl", "commitment_salt"),
+        ("blocks.jsonl", "signature"),
     ] {
         let (code, report) = with_token(&c, file, column, "1e999");
         assert_eq!(code, Some(2), "{file} {column}: {report}");

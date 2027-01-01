@@ -315,6 +315,20 @@ pub struct BlockRow {
     pub first_chain_version: i64,
     pub last_chain_version: i64,
     pub last_chain_hash: String,
+    /// What only format 5 reads of the row ([`added_by_format_5`]).
+    #[serde(skip)]
+    pub format_5: BlockColumnsOfFormat5,
+}
+
+/// What evidence format 5 adds to a block. Absent in format 4, as with
+/// [`ActionColumnsOfFormat5`].
+#[derive(Debug, Default, Deserialize)]
+pub struct BlockColumnsOfFormat5 {
+    /// The deployment's signature over the block (spec §7): 64 bytes in hex,
+    /// null on a block that carries none. Kept as the row writes it: one that
+    /// is not that text is a signature that does not verify.
+    #[serde(default)]
+    pub signature: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -684,7 +698,16 @@ impl Bundle {
         let bytes = read("events.jsonl")?;
         let events = parse_jsonl("events.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
         let bytes = read("blocks.jsonl")?;
-        let blocks = parse_jsonl("blocks.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
+        let blocks = parse_jsonl(
+            "blocks.jsonl",
+            bytes,
+            &mut kept,
+            |row: &mut BlockRow, line| {
+                row.format_5 = added_by_format_5(format, line)?;
+                Ok(())
+            },
+            |_| None,
+        )?;
         let bytes = read("config_archive.jsonl")?;
         let configs = parse_jsonl(
             "config_archive.jsonl",

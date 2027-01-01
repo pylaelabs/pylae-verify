@@ -12,8 +12,10 @@ mod build;
 mod declared_format;
 mod salted_content;
 mod sealed_fields;
+mod signed_blocks;
 mod specification;
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::process::Command;
 
@@ -40,6 +42,10 @@ fn run<S: AsRef<OsStr>>(args: &[S]) -> Ran {
 
 fn verify(c: &Chain) -> Ran {
     run(&[c.write().path()])
+}
+
+fn verify_with_key(c: &Chain, key: &str) -> Ran {
+    run(&[OsStr::new("--key"), key.as_ref(), c.write().path().as_ref()])
 }
 
 /// The bundle passes before anything is changed in it. Without this, a bundle
@@ -94,5 +100,22 @@ impl Ran {
             .filter(|l| !l.starts_with("bundle: "))
             .map(|l| format!("{l}\n"))
             .collect()
+    }
+
+    /// The slots the line that opens with `label` names: `slots 1-4, 8`.
+    fn slots(&self, label: &str) -> Option<BTreeSet<i64>> {
+        let line = self
+            .stdout
+            .lines()
+            .find_map(|l| Some(l.split_once(label)?.1))?;
+        let line = line.split('(').next().unwrap_or(line);
+        let mut slots = BTreeSet::new();
+        for run in line.split(|c: char| !c.is_ascii_digit() && c != '-') {
+            let (first, last) = run.split_once('-').unwrap_or((run, run));
+            if let (Ok(first), Ok(last)) = (first.parse::<i64>(), last.parse::<i64>()) {
+                slots.extend(first..=last);
+            }
+        }
+        Some(slots)
     }
 }

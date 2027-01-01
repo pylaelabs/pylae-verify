@@ -101,7 +101,8 @@ const FILES: [RowFile; 6] = [
             "first_action_id", "last_action_id", "first_chain_version", "last_chain_version",
             "last_chain_hash", "created_at",
         ],
-        added_by_format_5: &[] },
+        // A signature taken away since is a change, the first block's too.
+        added_by_format_5: &["signature"] },
     RowFile { name: "config_archive.jsonl", rows: "config artifacts", by: "hash(es)",
         // Cut at a character: the hash is the bundle's word, and need not be ASCII.
         keys: |b| b.configs.iter().map(|c| (c.content_hash.as_str().into(),

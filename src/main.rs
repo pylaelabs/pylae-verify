@@ -17,8 +17,13 @@
 //!
 //! With `--earlier`, 1 is also a row of the earlier bundle missing or changed,
 //! or that bundle not intact, and 2 that bundle not read. Its gaps are a note.
+//!
+//! With `--key`, the public key of the deployment, 1 is also a block signature
+//! that does not verify with it, or a block with none after one that carries
+//! one; and 3 is also a bundle no block of which carries a signature, which
+//! goes before its gaps (spec §7).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,27 +32,29 @@ use pylae_verify::bundle::{Bundle, BundleWithText};
 use pylae_verify::chain::Format;
 use pylae_verify::compare::{compare, Comparison};
 use pylae_verify::records::{named_records, named_slots, Records};
-use pylae_verify::verify::{self, BeganOnFree, Outcome, Report};
+use pylae_verify::signature::PublicKey;
+use pylae_verify::verify::{self, BeganOnFree, Outcome, Report, Signatures};
 use pylae_verify::SPEC_VERSION;
 
 fn main() -> ExitCode {
     // `args_os`: a folder name need not be Unicode, and reading it must not
     // stop the verifier.
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let earlier = match take_earlier(&mut args) {
-        Ok(earlier) => earlier,
+    let Options { earlier, key } = match take_options(&mut args) {
+        Ok(options) => options,
         Err(problem) => {
             eprintln!("error: {problem}");
             eprint!("{}", usage());
             return ExitCode::from(2);
         }
     };
+    let no_option = earlier.is_none() && key.is_none();
     let dir = match args.as_slice() {
-        [one] if earlier.is_none() && (one == "-h" || one == "--help") => {
+        [one] if no_option && (one == "-h" || one == "--help") => {
             print!("{}", usage());
             return ExitCode::SUCCESS;
         }
-        [one] if earlier.is_none() && one == "--version" => {
+        [one] if no_option && one == "--version" => {
             println!(
                 "pylae-verify {} (evidence format spec {SPEC_VERSION})",
                 env!("CARGO_PKG_VERSION")
@@ -64,7 +71,7 @@ fn main() -> ExitCode {
         }
         [one] => Path::new(one),
         [dashes, one] if dashes == "--" => Path::new(one),
-        [] if earlier.is_none() => {
+        [] if no_option => {
             eprint!("{}", usage());
             return ExitCode::from(2);
         }
@@ -76,13 +83,13 @@ fn main() -> ExitCode {
     };
 
     let outcome = match &earlier {
-        None => verify_alone(dir),
-        Some(earlier) => verify_and_compare(dir, Path::new(earlier)),
+        None => verify_alone(dir, key.as_ref()),
+        Some(earlier) => verify_and_compare(dir, Path::new(earlier), key.as_ref()),
     };
     match outcome {
         Ok(Outcome::Ok) => ExitCode::SUCCESS,
         Ok(Outcome::Failed) => ExitCode::from(1),
-        Ok(Outcome::Gaps) => ExitCode::from(3),
+        Ok(Outcome::Unsigned | Outcome::Gaps) => ExitCode::from(3),
         Err(e) => {
             eprintln!("error: {}", shown(&e));
             ExitCode::from(2)
@@ -90,40 +97,70 @@ fn main() -> ExitCode {
     }
 }
 
-/// Takes `--earlier` out of `args`, with its value: the argument after it,
-/// whatever that is. From `--` on there are no options.
-fn take_earlier(args: &mut Vec<OsString>) -> Result<Option<OsString>, &'static str> {
-    let mut earlier = None;
-    let mut at = 0;
-    while at < args.len() && args[at] != "--" {
-        if args[at] != "--earlier" {
-            at += 1;
-        } else if earlier.is_some() {
-            return Err("--earlier goes once");
-        } else if at + 1 == args.len() {
-            return Err("--earlier needs the folder of the earlier bundle after it");
-        } else {
-            earlier = args.drain(at..at + 2).nth(1);
-        }
-    }
-    Ok(earlier)
+/// What the two options give.
+struct Options {
+    /// The folder of the earlier bundle.
+    earlier: Option<OsString>,
+    /// The public key of the deployment.
+    key: Option<PublicKey>,
 }
 
-fn verify_alone(dir: &Path) -> Result<Outcome, String> {
+/// Takes `--earlier` and `--key` out of `args`, each with its value: the
+/// argument after it, whatever that is. From `--` on there are no options.
+fn take_options(args: &mut Vec<OsString>) -> Result<Options, &'static str> {
+    let (mut earlier, mut key) = (None, None);
+    let mut at = 0;
+    while at < args.len() && args[at] != "--" {
+        // The option and the argument after it, if there is one.
+        let with_its_value = at..args.len().min(at + 2);
+        if args[at] == "--earlier" {
+            if earlier.is_some() {
+                return Err("--earlier goes once");
+            }
+            earlier = args.drain(with_its_value).nth(1);
+            if earlier.is_none() {
+                return Err("--earlier needs the folder of the earlier bundle after it");
+            }
+        } else if args[at] == "--key" {
+            if key.is_some() {
+                return Err("--key goes once");
+            }
+            let value = args.drain(with_its_value).nth(1);
+            let read = value.as_deref().and_then(OsStr::to_str);
+            key = read.and_then(PublicKey::from_hex);
+            if key.is_none() {
+                return Err(
+                    "--key needs the public key of the deployment after it: 64 hexadecimal \
+                     digits, which are a key",
+                );
+            }
+        } else {
+            at += 1;
+        }
+    }
+    Ok(Options { earlier, key })
+}
+
+fn verify_alone(dir: &Path, key: Option<&PublicKey>) -> Result<Outcome, String> {
     let bundle = Bundle::load(dir)?;
-    let report = verify::verify(&bundle);
+    let report = verify::verify_with_key(&bundle, key);
     print_report(&bundle, &report);
     print_result(&report);
     Ok(report.outcome())
 }
 
 /// Verifies the bundle, and holds it to an earlier one, which is verified on
-/// its own. Nothing is printed unless both were read.
-fn verify_and_compare(dir: &Path, earlier: &Path) -> Result<Outcome, String> {
+/// its own. Nothing is printed unless both were read. The key is held to the
+/// bundle verified, and not to the earlier one.
+fn verify_and_compare(
+    dir: &Path,
+    earlier: &Path,
+    key: Option<&PublicKey>,
+) -> Result<Outcome, String> {
     let bundle = BundleWithText::load(dir)?;
     let earlier = BundleWithText::load(earlier).map_err(|e| format!("the earlier bundle: {e}"))?;
     let comparison = compare(&earlier, &bundle);
-    let report = verify::verify(&bundle.bundle);
+    let report = verify::verify_with_key(&bundle.bundle, key);
     let earlier_report = verify::verify(&earlier.bundle);
     let failed = !comparison.problems.is_empty() || earlier_report.outcome() == Outcome::Failed;
     let outcome = if failed {
@@ -147,6 +184,12 @@ fn usage() -> String {
          pylae-verify --earlier <earlier-bundle-dir> <bundle-dir>\n                                \
          the same, and whether anything in a bundle exported\n                                \
          earlier is missing from this one, or changed\n  \
+         pylae-verify --key <public-key> <bundle-dir>\n                                \
+         the same, and what the signatures of the blocks of\n                                \
+         a bundle of evidence format 5 cover: <public-key> is\n                                \
+         the deployment's, 64 hexadecimal digits, got from it\n                                \
+         by another way than the bundle; it goes with\n                                \
+         --earlier too, and is held to <bundle-dir>\n  \
          pylae-verify --version\n  \
          pylae-verify --help\n",
         env!("CARGO_PKG_VERSION")
@@ -317,6 +360,14 @@ fn print_report(b: &Bundle, r: &Report) {
         section(merkle_title, &r.block_problems);
     }
     notes(&r.block_notes);
+    if r.format == Format::Five && r.signatures.is_none() {
+        // Without a key no signature is judged, and the report says so.
+        println!(
+            "  [note] {} of {} block(s) carry a signature; none was checked, which takes the \
+             public key of the deployment (--key, spec §7)",
+            r.signed_blocks, r.block_count
+        );
+    }
     section(
         "tombstone consistency (GDPR erasure)",
         &r.tombstone_problems,
@@ -349,6 +400,9 @@ fn print_report(b: &Bundle, r: &Report) {
         list(&r.config_unresolved);
     }
     note_allowed_actions(r);
+    if let Some(signatures) = &r.signatures {
+        print_signatures(r.format, signatures);
+    }
 
     println!("\nLevel 2 — attribution (authorship / anti-operator tamper):");
     println!(
@@ -356,12 +410,74 @@ fn print_report(b: &Bundle, r: &Report) {
     );
 }
 
+/// What the public key given says of the signatures the blocks carry (spec
+/// §7): each block whose signature does not verify, or that carries none after
+/// one that does, and, when one verifies, the slots of the leaves it covers
+/// and those of the leaves no signature covers.
+fn print_signatures(format: Format, s: &Signatures) {
+    println!("\nBlock signatures — with the public key given (spec §7):");
+    if s.carried == 0 {
+        let why = match format {
+            Format::Four => "evidence format 4 has no block signatures",
+            Format::Five => "no block carries a signature",
+        };
+        println!("  [none] {why}: nothing was checked against the key");
+    } else if s.problems.is_empty() {
+        println!(
+            "  [ok]   each of the {} signature(s) the blocks carry verifies with this key",
+            s.carried
+        );
+    } else {
+        println!("  [FAIL] signatures of the blocks, with this key");
+        list(&s.problems);
+        if s.verified == 0 {
+            println!(
+                "           - no signature verifies with this key: it may be another \
+                 deployment's key"
+            );
+        }
+    }
+    notes(&s.notes);
+    if s.verified > 0 {
+        println!(
+            "  [note] signed with this key: {}",
+            signed_slots(&s.covered)
+        );
+        println!(
+            "  [note] under no signature: {}",
+            signed_slots(&s.uncovered)
+        );
+    }
+}
+
+/// `slots 1-100`, `slot 7` or `no slot`, of runs of slots.
+fn signed_slots(runs: &[(i64, i64)]) -> String {
+    let named: Vec<String> = runs
+        .iter()
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        })
+        .collect();
+    match runs {
+        [] => "no slot".to_string(),
+        [(first, last)] if first == last => format!("slot {first}"),
+        _ => format!("slots {}", named.join(", ")),
+    }
+}
+
 /// The note of spec §10, "The records beside an allowed action". Its first
 /// line says what it is worth, which is what Level 1 concluded; its labels
 /// name the records and never say what became of a call.
 fn note_allowed_actions(r: &Report) {
-    let worth = match r.outcome() {
-        Outcome::Ok => "Level 1 shows the bundle consistent, not who wrote it (spec §10)",
+    let worth = match r.level_one() {
+        // Level 1 concludes one of three: what a key adds is not its to say.
+        Outcome::Ok | Outcome::Unsigned => {
+            "Level 1 shows the bundle consistent, not who wrote it (spec §10)"
+        }
         Outcome::Gaps => {
             "Level 1 concludes GAPS: it has not shown the bundle consistent throughout, and never \
              shows who wrote it (spec §10); what it could not check is listed above"
@@ -542,6 +658,11 @@ fn print_result_of_both(outcome: Outcome, r: &Report, earlier: &Report, c: &Comp
             "RESULT: GAPS — no discrepancy found, and {held}. This bundle has slots no leaf \
              holds: whether something explains them is a Level 2 question (spec §10)."
         ),
+        Outcome::Unsigned => println!(
+            "RESULT: UNSIGNED — no discrepancy found, and {held}. No block of this bundle \
+             carries a signature: nothing was checked against the key.{}",
+            also_gaps(r)
+        ),
         Outcome::Failed => {
             let mut failed = Vec::new();
             if r.outcome() == Outcome::Failed {
@@ -568,6 +689,42 @@ fn print_result_of_both(outcome: Outcome, r: &Report, earlier: &Report, c: &Comp
     }
 }
 
+/// What a bundle with slots no leaf holds leaves unproven, in the words of the
+/// result. Empty when every slot holds a leaf.
+fn gaps_found(r: &Report) -> Vec<String> {
+    let mut what = Vec::new();
+    if !r.linkage_gaps.is_empty() {
+        what.push(format!(
+            "{} gap(s) — slots no leaf holds — leave linkage unproven across them",
+            r.linkage_gaps.len()
+        ));
+    }
+    if !r.blocks_short_of_a_leaf.is_empty() {
+        what.push(format!(
+            "sealed block(s) {} hold a slot no leaf holds, their roots not judged",
+            r.blocks_short_of_a_leaf
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    what
+}
+
+/// What a result that goes before the gaps says of them too: nothing when
+/// there is none.
+fn also_gaps(r: &Report) -> String {
+    let what = gaps_found(r);
+    if what.is_empty() {
+        return String::new();
+    }
+    format!(
+        " Also, {}: whether something explains them is a Level 2 question (spec §10).",
+        what.join("; ")
+    )
+}
+
 fn print_result(r: &Report) {
     println!();
     match r.outcome() {
@@ -575,30 +732,16 @@ fn print_result(r: &Report) {
             "RESULT: OK — structural integrity verified ({} leaves, {} blocks).",
             r.leaf_count, r.block_count
         ),
-        Outcome::Gaps => {
-            let mut what = Vec::new();
-            if !r.linkage_gaps.is_empty() {
-                what.push(format!(
-                    "{} gap(s) — slots no leaf holds — leave linkage unproven across them",
-                    r.linkage_gaps.len()
-                ));
-            }
-            if !r.blocks_short_of_a_leaf.is_empty() {
-                what.push(format!(
-                    "sealed block(s) {} hold a slot no leaf holds, their roots not judged",
-                    r.blocks_short_of_a_leaf
-                        .iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            println!(
-                "RESULT: GAPS — no discrepancy found, and {}. Whether something explains them \
-                 is a Level 2 question (spec §10).",
-                what.join("; ")
-            );
-        }
+        Outcome::Gaps => println!(
+            "RESULT: GAPS — no discrepancy found, and {}. Whether something explains them \
+             is a Level 2 question (spec §10).",
+            gaps_found(r).join("; ")
+        ),
+        Outcome::Unsigned => println!(
+            "RESULT: UNSIGNED — no discrepancy found, and no block carries a signature: nothing \
+             was checked against the key.{}",
+            also_gaps(r)
+        ),
         Outcome::Failed => println!(
             "RESULT: FAILED — {} discrepancy(ies) found. This bundle is not intact.",
             r.discrepancies()

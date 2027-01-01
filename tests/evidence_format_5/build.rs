@@ -306,6 +306,14 @@ impl Chain {
         other
     }
 
+    /// Read from the genesis of `began`, in a bundle that declares `declared`.
+    pub fn began(mut self, began: &str, declared: &str, instance_id: &str) -> Self {
+        self.genesis = genesis(began);
+        self.identity["stored_seed_fingerprint"] = declared.into();
+        self.identity["instance_id"] = instance_id.into();
+        self
+    }
+
     pub fn next(&self) -> i64 {
         self.stamps.len() as i64 + 1
     }
@@ -729,6 +737,8 @@ pub const TRUNCATED: i64 = 7;
 pub const WITHOUT_PARAMS: i64 = 8;
 pub const ERASED: i64 = 9;
 pub const LAST_SLOT: i64 = 13;
+/// The first and the last slot of each block.
+pub const BLOCKS: [(i64, i64); 2] = [(1, 8), (9, 12)];
 
 pub fn deployment_signed_by(built: i64, signer: Option<u8>) -> Chain {
     let mut c = Chain::new(built);

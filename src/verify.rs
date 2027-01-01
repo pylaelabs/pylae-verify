@@ -8,9 +8,12 @@
 //!
 //! Which construction builds a leaf is the bundle's evidence format, the one
 //! `identity.json` declares (spec §3, §9): format 4 is read as it always was,
-//! and format 5 by its own constructions, with the checks it adds.
+//! and format 5 by its own constructions, with the checks it adds. With the
+//! public key of the deployment, the signatures the blocks of format 5 carry
+//! are checked too ([`verify_with_key`], spec §7): that is no part of Level 1,
+//! which stays keyless.
 //!
-//! Three outcomes ([`Outcome`]). Any leaf/Merkle/tombstone/manifest mismatch or
+//! Three outcomes of Level 1 ([`Outcome`]). Any leaf/Merkle/tombstone/manifest mismatch or
 //! config resolution failure is a discrepancy, and structural verification
 //! fails. A slot no leaf holds is not one: at Level 1 it is a **gap** (spec
 //! §10), which this level reports and does not thread linkage through, and
@@ -27,11 +30,12 @@ use serde_json::Value;
 use crate::bundle::{ActionRow, BlockRow, Bundle, ErasureRow, EventRow, SnapshotRow};
 use crate::canonical::{canonical_json, canonical_params_hash, canonical_value_hash, sha256_hex};
 use crate::chain::{
-    block_root, content_commitment, free_fingerprint, genesis_hash, normalize_timestamp,
-    tombstone_hash_of, uuid_bytes, ActionLeaf, ActionLeafV5, ErasureLeaf, EventLeaf, Format,
-    ResponseLeaf, SnapshotInputs,
+    block_root, block_signed_part, content_commitment, free_fingerprint, genesis_hash,
+    normalize_timestamp, tombstone_hash_of, uuid_bytes, ActionLeaf, ActionLeafV5, ErasureLeaf,
+    EventLeaf, Format, ResponseLeaf, SnapshotInputs,
 };
 use crate::records::{beside_allowed_actions, AllowedActions};
+use crate::signature::PublicKey;
 
 /// The highest slot and the highest block number a chain writes: 2^53 − 1,
 /// the largest integer every JSON reader holds exactly, far past any slot a
@@ -98,6 +102,29 @@ pub struct Report {
     /// §10). Report-only: neither [`Report::discrepancies`] nor
     /// [`Report::outcome`] reads it.
     pub allowed_actions: AllowedActions,
+    /// How many blocks carry a signature, in a bundle of format 5 (spec §7).
+    /// Format 4 has none.
+    pub signed_blocks: usize,
+    /// What the public key given found of those signatures. `None` without a
+    /// key: no signature is then judged.
+    pub signatures: Option<Signatures>,
+}
+
+/// What a public key says of the signatures the blocks carry (spec §7).
+#[derive(Debug, Default)]
+pub struct Signatures {
+    /// How many blocks carry a signature, and how many of those verify.
+    pub carried: usize,
+    pub verified: usize,
+    /// A signature that does not verify with the key, and a block with none
+    /// after one that carries one: discrepancies, each naming its block.
+    pub problems: Vec<String>,
+    /// The blocks with no signature before the first that carries one.
+    pub notes: Vec<String>,
+    /// The slots of the leaves a signature that verifies covers, in runs, and
+    /// those of every other leaf.
+    pub covered: Vec<(i64, i64)>,
+    pub uncovered: Vec<(i64, i64)>,
 }
 
 /// Why a chain is read from the Free fingerprint: the record of the move from
@@ -124,7 +151,7 @@ pub struct LeavesByClass {
     pub events: usize,
 }
 
-/// What Level 1 concludes about a bundle.
+/// What Level 1 concludes about a bundle, and what a public key adds to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Every keyless check holds, and every slot from genesis to the last
@@ -136,6 +163,10 @@ pub enum Outcome {
     Gaps,
     /// A check found a discrepancy.
     Failed,
+    /// Only with a public key: no check found a discrepancy, and no block
+    /// carries a signature, so nothing was checked against the key. It goes
+    /// before [`Outcome::Gaps`], which the report then names too.
+    Unsigned,
 }
 
 impl Report {
@@ -152,9 +183,16 @@ impl Report {
         self.outcome() == Outcome::Ok
     }
 
-    /// The discrepancies found, gaps aside.
+    /// The discrepancies found, gaps aside: Level 1's, and those of the
+    /// signatures when a key was given.
     #[must_use]
     pub fn discrepancies(&self) -> usize {
+        let of_signatures = self.signatures.as_ref().map_or(0, |s| s.problems.len());
+        self.structural_discrepancies() + of_signatures
+    }
+
+    /// The discrepancies Level 1 found.
+    fn structural_discrepancies(&self) -> usize {
         self.manifest_problems.len()
             + self.leaf_mismatches.len()
             + self.block_problems.len()
@@ -164,11 +202,25 @@ impl Report {
             + usize::from(self.genesis_error.is_some())
     }
 
-    /// What the level concludes: a discrepancy fails it; otherwise gaps leave
-    /// it neither passed nor failed; otherwise it passes.
+    /// What the run concludes: Level 1's conclusion and, with a key, what the
+    /// signatures add to it. A discrepancy of either fails it; with none, a
+    /// bundle no block of which carries a signature was not checked against
+    /// the key, which goes before its gaps.
     #[must_use]
     pub fn outcome(&self) -> Outcome {
-        if self.discrepancies() > 0 {
+        match (self.level_one(), &self.signatures) {
+            (Outcome::Failed, _) | (_, None) => self.level_one(),
+            (_, Some(signatures)) if !signatures.problems.is_empty() => Outcome::Failed,
+            (_, Some(signatures)) if signatures.carried == 0 => Outcome::Unsigned,
+            (level_one, Some(_)) => level_one,
+        }
+    }
+
+    /// What Level 1 concludes: a discrepancy fails it; otherwise gaps leave
+    /// it neither passed nor failed; otherwise it passes.
+    #[must_use]
+    pub fn level_one(&self) -> Outcome {
+        if self.structural_discrepancies() > 0 {
             Outcome::Failed
         } else if !self.linkage_gaps.is_empty() || !self.blocks_short_of_a_leaf.is_empty() {
             Outcome::Gaps
@@ -284,6 +336,12 @@ fn beginning(b: &Bundle, declared: &str) -> (String, Option<i64>) {
 }
 
 pub fn verify(b: &Bundle) -> Report {
+    verify_with_key(b, None)
+}
+
+/// [`verify`], and with `key`, the public key of the bundle's deployment got
+/// by another way, what the signatures of its blocks say (spec §7).
+pub fn verify_with_key(b: &Bundle, key: Option<&PublicKey>) -> Report {
     let format = b.format;
     // ── MANIFEST integrity (spec §9.1) ─────────────────────────────────────
     let mut r = Report {
@@ -837,6 +895,24 @@ pub fn verify(b: &Bundle) -> Report {
         )),
     }
 
+    // ── Block signatures (spec §7) ─────────────────────────────────────────
+    //
+    // Format 4 has none: whatever a block row of it carries under that name
+    // is not read, and with a key nothing of it was checked against the key.
+    if format == Format::Five {
+        r.signed_blocks = blocks
+            .iter()
+            .filter(|bl| bl.format_5.signature.is_some())
+            .count();
+    }
+    r.signatures = key.map(|key| match format {
+        Format::Four => Signatures::default(),
+        Format::Five => {
+            let slots: Vec<i64> = index.keys().copied().collect();
+            check_signatures(key, &blocks, &slots, &stored_by_cv, holds)
+        }
+    });
+
     // ── Config anchors (spec §9.2, report-only) ────────────────────────────
     for c in &b.configs {
         let resolved = match c.kind.as_str() {
@@ -918,6 +994,105 @@ pub fn verify(b: &Bundle) -> Report {
     }
 
     r
+}
+
+/// What `key` says of the signatures `blocks` carry, in ascending block
+/// number (spec §7), and which of the leaves in `slots`, ascending, they cover.
+///
+/// A leaf is covered when it recomputed (`holds`) and is reached, going back
+/// slot by slot through leaves that recomputed, from the last slot of a block
+/// whose signature verifies and whose `last_chain_hash` is that leaf's. The
+/// signature fixes the hash of the block's last leaf, and a leaf that
+/// recomputes folds the hash of the one before it: with no slot empty, that
+/// ties every leaf below, those of blocks with no signature included. The leaf
+/// after an empty slot is not recomputed, and there the reach of a signature
+/// ends.
+fn check_signatures(
+    key: &PublicKey,
+    blocks: &[&BlockRow],
+    slots: &[i64],
+    stored_by_cv: &HashMap<i64, &str>,
+    holds: impl Fn(i64) -> bool,
+) -> Signatures {
+    let mut found = Signatures::default();
+    let mut before_the_first: Vec<i64> = Vec::new();
+    // The last slot of each block a signature that verifies ties to its leaf.
+    let mut signed_ends: BTreeSet<i64> = BTreeSet::new();
+    for bl in blocks {
+        let Some(signature) = &bl.format_5.signature else {
+            if found.carried == 0 {
+                before_the_first.push(bl.block_number);
+            } else {
+                found.problems.push(format!(
+                    "block {}: carries no signature, and a block before it carries one",
+                    bl.block_number
+                ));
+            }
+            continue;
+        };
+        found.carried += 1;
+        let signed = block_signed_part(
+            bl.block_number,
+            bl.first_chain_version,
+            bl.last_chain_version,
+            bl.actions_count,
+            &bl.merkle_root,
+            bl.prev_block_merkle.as_deref(),
+            &bl.last_chain_hash,
+        );
+        // A signature that is not 64 bytes in hex is one that does not verify.
+        if !signature.as_str().is_some_and(|s| key.signed(&signed, s)) {
+            found.problems.push(format!(
+                "block {}: its signature does not verify with this key",
+                bl.block_number
+            ));
+            continue;
+        }
+        found.verified += 1;
+        let last = bl.last_chain_version;
+        if !header_out_of_domain(bl)
+            && stored_by_cv.get(&last) == Some(&bl.last_chain_hash.as_str())
+        {
+            signed_ends.insert(last);
+        }
+    }
+    if found.carried > 0 && !before_the_first.is_empty() {
+        found.notes.push(format!(
+            "block(s) {} carry no signature, and come before the first block that carries one",
+            format_runs(&runs_of(&before_the_first))
+        ));
+    }
+    let mut covered: Vec<i64> = Vec::new();
+    let mut uncovered: Vec<i64> = Vec::new();
+    // The slot the walk back from a covered leaf reaches next.
+    let mut reached: Option<i64> = None;
+    for &slot in slots.iter().rev() {
+        if holds(slot) && (reached == Some(slot) || signed_ends.contains(&slot)) {
+            covered.push(slot);
+            reached = Some(slot - 1);
+        } else {
+            uncovered.push(slot);
+            reached = None;
+        }
+    }
+    covered.reverse();
+    uncovered.reverse();
+    found.covered = runs_of(&covered);
+    found.uncovered = runs_of(&uncovered);
+    found
+}
+
+/// The runs of consecutive numbers in `ascending`. They are a bundle's word,
+/// a block number among them, and may be any integer.
+fn runs_of(ascending: &[i64]) -> Vec<(i64, i64)> {
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for &n in ascending {
+        match runs.last_mut() {
+            Some((_, last)) if n.checked_sub(*last).is_some_and(|apart| apart <= 1) => *last = n,
+            _ => runs.push((n, n)),
+        }
+    }
+    runs
 }
 
 /// Whether the session a row names, when it names one, is the one its leaf
@@ -1549,6 +1724,17 @@ pub(crate) fn format_runs(runs: &[(i64, i64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Block numbers are read from the bundle, and the two ends of the
+    /// integers are no run.
+    #[test]
+    fn numbers_far_apart_are_runs_of_their_own() {
+        assert_eq!(runs_of(&[1, 2, 3, 7]), vec![(1, 3), (7, 7)]);
+        assert_eq!(
+            runs_of(&[i64::MIN, -1, 0, i64::MAX]),
+            vec![(i64::MIN, i64::MIN), (-1, 0), (i64::MAX, i64::MAX)]
+        );
+    }
 
     /// The fixtures only ever leave single empty slots, so the run-joining
     /// branch is exercised here or nowhere. Runs come from the slots held,
