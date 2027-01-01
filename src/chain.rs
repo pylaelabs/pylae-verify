@@ -1,11 +1,14 @@
 //! Chain constructions — Pylae Evidence Format Specification §3–§7.
 //!
 //! Clean-room implementation of the leaf preimages, genesis, tombstone, and
-//! Merkle constructions, byte-for-byte per the spec. Every function here is
-//! held to real `pylae chain export` output: the bundles under
-//! `tests/fixtures/` recompute to the exact stored `chain_hash`.
+//! Merkle constructions, byte-for-byte per the spec. The constructions of
+//! evidence format 4 are held to real `pylae chain export` output: the bundles
+//! under `tests/fixtures/` recompute to the exact stored `chain_hash`. No
+//! producer has exported format 5 yet, and what it builds another way is held
+//! to the vector of spec §11.2 and to bundles the tests build from the text.
 //!
-//! No Pylae product code is used; only `sha2` via [`crate::canonical`].
+//! No Pylae product code is used; only `sha2` via [`crate::canonical`]. A block's
+//! signature is checked in [`crate::signature`], over the bytes built here.
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -21,6 +24,12 @@ const DS_RESPONSE_CHAIN_HASH: &[u8] = b"pylae:response_chain_hash:v1";
 const DS_GENESIS: &[u8] = b"pylae:genesis:v2";
 const DS_TOMBSTONE: &[u8] = b"pylae:tombstone:v1";
 const DS_SNAPSHOT: &[u8] = b"pylae:snapshot_hash:v1";
+// The constructions evidence format 5 builds another way (spec §3).
+const DS_CHAIN_HASH_V5: &[u8] = b"pylae:chain_hash:v5"; // action + erasure leaves
+const DS_RESPONSE_CHAIN_HASH_V2: &[u8] = b"pylae:response_chain_hash:v2";
+const DS_TOMBSTONE_V2: &[u8] = b"pylae:tombstone:v2";
+const DS_CONTENT_COMMITMENT: &[u8] = b"pylae:content_commitment:v1";
+const DS_BLOCK_SIGNATURE: &[u8] = b"pylae:block_signature:v1";
 /// The salt of the seed derivation (spec §8).
 const DS_SEED: &[u8] = b"pylae:seed:v1";
 
@@ -33,6 +42,39 @@ const KIND_RESPONSE: u8 = 0x04;
 // ── Merkle domain bytes (spec §7). ──────────────────────────────────────────
 const MERKLE_LEAF: u8 = 0x00;
 const MERKLE_INTERNAL: u8 = 0x01;
+
+/// The evidence format of a bundle (spec §3): which construction builds its
+/// action, erasure and response leaves and its tombstones. A bundle declares
+/// it in `identity.json`, and one that declares none is of format 4 (spec §9).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Four,
+    Five,
+}
+
+impl Format {
+    /// The number a bundle declares it by.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Format::Four => 4,
+            Format::Five => 5,
+        }
+    }
+}
+
+/// The commitment to a content under the salt of its action's row (spec
+/// §2.2, format 5): what a row and a leaf keep of the parameters, of the
+/// response and of the trace of the decision.
+#[must_use]
+pub fn content_commitment(salt: &[u8; 32], content: &Value) -> String {
+    let mut b = Vec::with_capacity(128);
+    b.extend_from_slice(DS_CONTENT_COMMITMENT);
+    b.extend_from_slice(salt);
+    write_value(&mut b, content);
+    sha256_hex(&b)
+}
 
 /// Normalize an exported timestamp to the form committed in the preimage.
 ///
@@ -88,7 +130,7 @@ pub fn free_fingerprint(instance_id: &str) -> Option<String> {
 /// The 16 bytes of a UUID in any of its textual forms: 32 hex digits, or with
 /// hyphens, alone, in braces or after `urn:uuid:`. The digits are read in
 /// either case. The bundle carries the text the producer's database records.
-fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
+pub(crate) fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
     let text = text.as_bytes();
     let mut digits = [0u8; 32];
     if text.len() == digits.len() {
@@ -179,8 +221,32 @@ pub fn tombstone_hash(
     reason: &str,
     original_params_hash: &str,
 ) -> String {
+    tombstone_hash_of(
+        Format::Four,
+        action_id,
+        redacted_at,
+        actor,
+        reason,
+        original_params_hash,
+    )
+}
+
+/// The tombstone hash of a bundle of `format` (spec §6): the same fields
+/// under the separator of that format.
+#[must_use]
+pub fn tombstone_hash_of(
+    format: Format,
+    action_id: &str,
+    redacted_at: &str,
+    actor: &str,
+    reason: &str,
+    original_params_hash: &str,
+) -> String {
     let mut buf = Vec::with_capacity(192);
-    buf.extend_from_slice(DS_TOMBSTONE);
+    buf.extend_from_slice(match format {
+        Format::Four => DS_TOMBSTONE,
+        Format::Five => DS_TOMBSTONE_V2,
+    });
     write_str(&mut buf, action_id);
     write_str(&mut buf, redacted_at);
     write_str(&mut buf, actor);
@@ -214,8 +280,14 @@ pub struct ActionLeaf<'a> {
 impl ActionLeaf<'_> {
     #[must_use]
     pub fn hash(&self) -> String {
-        let mut b = Vec::with_capacity(256);
-        b.extend_from_slice(DS_CHAIN_HASH);
+        sha256_hex(&self.preimage(DS_CHAIN_HASH))
+    }
+
+    /// The preimage under `separator`: the whole of it in format 4, and what
+    /// the one of format 5 opens with.
+    fn preimage(&self, separator: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(512);
+        b.extend_from_slice(separator);
         b.push(KIND_ACTION);
         write_i64(&mut b, self.chain_version);
         write_i64(&mut b, self.chain_version - 1);
@@ -232,6 +304,40 @@ impl ActionLeaf<'_> {
         write_str(&mut b, self.snapshot_hash);
         b.push(u8::from(self.request_params_truncated));
         write_i64(&mut b, self.request_params_original_size);
+        b
+    }
+}
+
+/// Action leaf of evidence format 5 (spec §5.1): the fields of format 4, in
+/// their order, and after them what that format left unsealed.
+pub struct ActionLeafV5<'a> {
+    /// The fields the two formats share. Its `params_hash` is a commitment
+    /// under the salt of the row.
+    pub shared: ActionLeaf<'a>,
+    /// The action's id, as its row writes it.
+    pub id: &'a str,
+    /// The session the producer minted.
+    pub internal_session_id: Option<&'a str>,
+    /// The MCP version negotiated for that session.
+    pub mcp_protocol_version: Option<&'a str>,
+    /// The commitment to the parameters left to send, on an allowed action.
+    pub forwarded_params_hash: Option<&'a str>,
+    /// The approved escalation that let the call through.
+    pub approved_escalation_id: Option<&'a str>,
+    /// The commitment to the trace of the decision.
+    pub evaluation_trace_hash: Option<&'a str>,
+}
+
+impl ActionLeafV5<'_> {
+    #[must_use]
+    pub fn hash(&self) -> String {
+        let mut b = self.shared.preimage(DS_CHAIN_HASH_V5);
+        write_str(&mut b, self.id);
+        write_opt_str(&mut b, self.internal_session_id);
+        write_opt_str(&mut b, self.mcp_protocol_version);
+        write_opt_str(&mut b, self.forwarded_params_hash);
+        write_opt_str(&mut b, self.approved_escalation_id);
+        write_opt_str(&mut b, self.evaluation_trace_hash);
         sha256_hex(&b)
     }
 }
@@ -250,8 +356,18 @@ pub struct ErasureLeaf<'a> {
 impl ErasureLeaf<'_> {
     #[must_use]
     pub fn hash(&self) -> String {
+        self.hash_of(Format::Four)
+    }
+
+    /// The leaf's hash in a bundle of `format`: the same fields under the
+    /// separator of that format.
+    #[must_use]
+    pub fn hash_of(&self, format: Format) -> String {
         let mut b = Vec::with_capacity(256);
-        b.extend_from_slice(DS_CHAIN_HASH);
+        b.extend_from_slice(match format {
+            Format::Four => DS_CHAIN_HASH,
+            Format::Five => DS_CHAIN_HASH_V5,
+        });
         b.push(KIND_ERASURE);
         write_i64(&mut b, self.chain_version);
         write_i64(&mut b, self.chain_version - 1);
@@ -307,8 +423,19 @@ pub struct ResponseLeaf<'a> {
 impl ResponseLeaf<'_> {
     #[must_use]
     pub fn hash(&self) -> String {
+        self.hash_of(Format::Four)
+    }
+
+    /// The leaf's hash in a bundle of `format`: the same fields under the
+    /// separator of that format. In format 5 its `response_raw_hash` is a
+    /// commitment under the salt of the action's row.
+    #[must_use]
+    pub fn hash_of(&self, format: Format) -> String {
         let mut b = Vec::with_capacity(256);
-        b.extend_from_slice(DS_RESPONSE_CHAIN_HASH);
+        b.extend_from_slice(match format {
+            Format::Four => DS_RESPONSE_CHAIN_HASH,
+            Format::Five => DS_RESPONSE_CHAIN_HASH_V2,
+        });
         b.push(KIND_RESPONSE);
         write_i64(&mut b, self.chain_version);
         write_i64(&mut b, self.chain_version - 1);
@@ -366,6 +493,31 @@ pub fn merkle_root(leaves: &[&str]) -> Option<[u8; 32]> {
         level = next;
     }
     level.into_iter().next()
+}
+
+/// What a deployment signs of a block (spec §7, format 5): its number, its
+/// range, its count, its root, the root of the block before and the hash of
+/// its last leaf, as the block's row states them.
+#[must_use]
+pub fn block_signed_part(
+    block_number: i64,
+    first_chain_version: i64,
+    last_chain_version: i64,
+    actions_count: i64,
+    merkle_root: &str,
+    prev_block_merkle: Option<&str>,
+    last_chain_hash: &str,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(256);
+    b.extend_from_slice(DS_BLOCK_SIGNATURE);
+    write_i64(&mut b, block_number);
+    write_i64(&mut b, first_chain_version);
+    write_i64(&mut b, last_chain_version);
+    write_i64(&mut b, actions_count);
+    write_str(&mut b, merkle_root);
+    write_opt_str(&mut b, prev_block_merkle);
+    write_str(&mut b, last_chain_hash);
+    b
 }
 
 /// Block root binding `actions_count` to the tree apex (spec §7):

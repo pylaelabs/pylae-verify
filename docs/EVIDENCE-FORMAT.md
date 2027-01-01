@@ -139,7 +139,16 @@ Object keys are always sorted; arrays preserve order.
   costs nothing elsewhere.
 - **`params_hash(params)`** := `""` (the empty string) when `params` is absent; otherwise
   `canonical_value_hash(params)`. The empty-string sentinel is unambiguous because
-  `params_hash` is itself length-prefixed wherever it is consumed.
+  `params_hash` is itself length-prefixed wherever it is consumed. In evidence format 5 (§3)
+  it is `""` when `params` is absent and otherwise the content commitment below.
+- **`content_commitment(salt, v)`** (evidence format 5) :=
+  `hex(H( "pylae:content_commitment:v1" || salt || write_value(v) ))`, where `salt` is 32 raw
+  bytes with no length prefix. It is what format 5 keeps of a content where format 4 keeps
+  its bare hash. The row of an action carries one salt, `commitment_salt` (§9), and under it
+  are committed the action's params, the params left to send, its response and the trace of
+  its decision. Whoever holds a content and the salt recomputes its commitment. Without the
+  salt, which an erasure clears (§6), a candidate content cannot be held against it. §11.2
+  publishes a vector.
 - **`snapshot_hash`** commits the contemporaneous forensic snapshot. Preimage (fixed field
   order — reordering re-keys every leaf):
   ```
@@ -191,13 +200,27 @@ bundle whose agent happened to send `1.0`.
 
 All ASCII, raw bytes, no length prefix. Changing any string re-keys every artifact under it.
 
+**Evidence formats.** A bundle is of one evidence format, which its `identity.json` declares
+as the integer `evidence_format` (§9); a bundle that declares none is of format 4. The format
+says which construction builds the action leaf, the erasure leaf, the response leaf and the
+tombstone, and its number is the version in the separator of the action leaf. Format 5 adds
+the content commitment (§2.2) and the block signature (§7). Genesis, the event leaf, the
+snapshot, the Merkle constructions and the attribution layer are the same in both. Where this
+document gives a construction once, it holds for both formats; where it gives two, it says
+which format each is of.
+
 | Constant | Value |
 |---|---|
-| Action/erasure leaf | `pylae:chain_hash:v4` |
+| Action/erasure leaf, format 4 | `pylae:chain_hash:v4` |
+| Action/erasure leaf, format 5 | `pylae:chain_hash:v5` |
 | Genesis | `pylae:genesis:v2` |
-| Tombstone | `pylae:tombstone:v1` |
+| Tombstone, format 4 | `pylae:tombstone:v1` |
+| Tombstone, format 5 | `pylae:tombstone:v2` |
 | Event leaf | `pylae:event_chain_hash:v1` |
-| Response leaf | `pylae:response_chain_hash:v1` |
+| Response leaf, format 4 | `pylae:response_chain_hash:v1` |
+| Response leaf, format 5 | `pylae:response_chain_hash:v2` |
+| Content commitment, format 5 | `pylae:content_commitment:v1` |
+| Block signature, format 5 | `pylae:block_signature:v1` |
 | Snapshot | `pylae:snapshot_hash:v1` |
 | Event HMAC key (HKDF info) — *attribution* | `pylae:event_hmac:v1` |
 | Event HMAC preimage — *attribution* | `pylae:event_preimage:v1` |
@@ -216,6 +239,11 @@ All ASCII, raw bytes, no length prefix. Changing any string re-keys every artifa
 | Response | `0x04` |
 
 **Merkle domain bytes:** leaf `0x00`, internal `0x01`.
+
+The response leaf and the tombstone fold the same fields in both formats. Their separators
+differ all the same, because what feeds one of their fields does: a content commitment in
+format 5, a bare hash in format 4. A separator means one construction, so no leaf of one
+format recomputes in the other.
 
 ---
 
@@ -236,7 +264,7 @@ move changes the fingerprint and rewrites no leaf, so the first leaf still links
 the Free fingerprint.
 
 The **Free fingerprint** of an `instance_id` is `hex(SHA-256(seed))`, with the seed of §8 and no
-host secret: computing it needs no key. §11.1 publishes one.
+host secret: computing it needs no key. §11.1 publishes one, and its genesis.
 
 **Which fingerprint a chain is read from (normative).** A verifier MUST start from the Free
 fingerprint of the `instance_id` in `identity.json` when `events.jsonl` carries a
@@ -273,7 +301,8 @@ Each recorded row is a **leaf** with a `chain_version` (monotonic position), a `
 or `genesis_hash` for the first). `prev_hash`, `params_hash`, `snapshot_hash`, and all other
 hash-valued fields enter preimages as their **hex strings** via `write_str`.
 
-Every leaf hash := `hex(H(preimage))`. The four preimages:
+Every leaf hash := `hex(H(preimage))`. The four preimages, each as format 4 builds it, and
+then what format 5 changes in it:
 
 ### 5.1 Action leaf (`0x00`)
 ```
@@ -291,6 +320,34 @@ applied any truncation — `request_params_truncated` and `request_params_origin
 record that truncation happened without changing what was committed. §9 gives the
 normative rule for recovering that value from a bundle.
 
+**Format 5.** The same fields, in the same order, under `"pylae:chain_hash:v5"`, and after
+them:
+
+```
+  || write_str(id) || write_opt_str(internal_session_id)
+  || write_opt_str(mcp_protocol_version) || write_opt_str(forwarded_params_hash)
+  || write_opt_str(approved_escalation_id) || write_opt_str(evaluation_trace_hash)
+```
+
+- `params_hash` is the content commitment (§2.2) to the params as they arrived, under the salt
+  of the action's row; `""` when there are none.
+- `id` is the action's own, and `internal_session_id` the session the producer minted for the
+  connection the call came on: both in the hyphenated lower-case text the row carries. A row
+  also carries `session_id`, the session the client named, which is null over stdio. No leaf
+  folds it, and §9 holds it to the sealed one.
+- `mcp_protocol_version` is the MCP version negotiated for that session.
+- `forwarded_params_hash` is the commitment, under the same salt, to the params the producer
+  left to send once it had applied its policies. It is present when the sealed `decision` is
+  `allow`, `""` when there are no params, and absent on every other decision. It equals
+  `params_hash` if and only if what was left to send is what arrived. It does not say that a
+  request was sent (§9.3).
+- `approved_escalation_id` is the id of the approved escalation that let the call through,
+  whatever the final decision; absent when there was none. The producer mints it, it names
+  nobody, and an erasure keeps it (§6).
+- `evaluation_trace_hash` is the commitment, under the same salt, to `evaluation_trace`, the
+  breakdown of the decision the row carries, taken as a value (`write_value`) and not as its
+  text; absent when the row carries no trace.
+
 ### 5.2 Erasure leaf (`0x02`)
 ```
 "pylae:chain_hash:v4" || 0x02
@@ -300,6 +357,8 @@ normative rule for recovering that value from a bundle.
 ```
 `actor` is opaque to the leaf and to the tombstone (§6), which fold the same text; §9 says what
 a producer writes in it.
+
+**Format 5.** The same fields under `"pylae:chain_hash:v5"`.
 
 ### 5.3 Event leaf (`0x03`)
 ```
@@ -319,6 +378,10 @@ binds it structurally).
   || write_str(action_id) || write_str(response_raw_hash)
   || bool(response_truncated) || i64le(response_original_size) || write_str(timestamp)
 ```
+
+**Format 5.** The same fields under `"pylae:response_chain_hash:v2"`. `response_raw_hash` is
+the content commitment (§2.2) to the response, under the salt of the row of the action it
+answers.
 
 The verifier selects the preimage by the leaf's **persisted kind**, never by heuristic. The
 distinct domain separator + kind byte make a forged payload of one kind unable to collide
@@ -341,16 +404,21 @@ tombstone_hash := hex(H(
 `tombstone_hash` is stored in **two** places: the action row (`redacted_marker_hash`) and
 the matching erasure event (`tombstone_hash`), and is folded into the erasure leaf (§5.2).
 
+**Format 5.** The same fields under `"pylae:tombstone:v2"`. `original_params_hash` is the
+commitment the action's row carried to its params (§2.2), copied as it was.
+
 **What the redaction clears, and what it cannot (normative).** The redaction nulls
 `request_params`, `response_summary`, `evaluation_trace`, `pii_detected`, `metadata`,
 `resource_uri`, `prompt_name`, `security_flags` and `response_hash`, and sets the four
 `redacted_*` marker fields — `redacted_marker_hash`, `redacted_at`, `redacted_actor` and
-`redacted_reason` — in the same transaction. A row carrying one set without the other is a
+`redacted_reason` — in the same transaction. In format 5 it nulls a tenth column with them,
+`commitment_salt`: an erased row that still carries its salt is one whose content a candidate
+can still be held against. A row carrying one set without the other is a
 partial erasure and MUST be surfaced. The rule is exhaustive in both directions:
 
-- a row with any marker set MUST have all four set, MUST have all nine cleared columns
-  null, and MUST be the target of an erasure leaf (§5.2) — a marker with no erasure is an
-  erasure the chain never recorded;
+- a row with any marker set MUST have all four set, MUST have every cleared column null, the
+  nine of format 4 or the ten of format 5, and MUST be the target of an erasure leaf (§5.2) — a
+  marker with no erasure is an erasure the chain never recorded;
 - a row that an erasure leaf targets MUST carry the markers.
 
 **Rows from earlier producers.** Producers before 0.2.1 did not clear `resource_uri`,
@@ -374,11 +442,31 @@ report a committed field as one the redaction merely chose to keep. Of what §5.
 columns of the action row; the rest — `chain_version`, `agent_id`, `method`, `tool_name`,
 `decision`, `decision_source`, `policy_id`, `server_id`, `timestamp`,
 `request_params_truncated` and `request_params_original_size` — are the columns an erasure
-cannot touch. A deployment that needs one of those fields to be erasable has to stop
+cannot touch. In format 5 so are the six that format adds to the leaf: `id`,
+`internal_session_id`, `mcp_protocol_version`, `forwarded_params_hash`,
+`approved_escalation_id` and `evaluation_trace_hash`. A deployment that needs one of those
+fields to be erasable has to stop
 committing it in the preimage — a domain-separator version bump under §11, not an erasure
-change. Producers MUST NOT write a value into a committed field that they also expose in an
-erasable one: the erasable copy is cleared, the committed copy is not, and the tombstone
-then attests a destruction that did not happen.
+change. Producers MUST NOT write into a committed field content of the call that can be a
+person's data and that they also expose in an erasable column: the erasable copy is cleared,
+the committed copy is not, and the tombstone then attests a destruction that did not happen.
+The name of the tool called, an identifier the producer mints (`policy_id`,
+`approved_escalation_id`) and the word that names a control (`decision_source`) are not such
+content and MAY appear in both; an erasure keeps the committed copy, and this section lists
+it among what it keeps. A commitment under the row's salt MAY stay, because the erasure
+clears the salt.
+
+**What an erased row leaves to hold a candidate against.** In format 4 the row of an erased
+action keeps `request_params_raw_hash` and `response_raw_hash`, and its erasure keeps
+`original_params_hash`: bare hashes of the content, which whoever holds a candidate for that
+content confirms it against. In format 5 those values, and `forwarded_params_hash` and
+`evaluation_trace_hash` with them, are commitments under a salt the erasure cleared: what the
+row, the erasure and the chain keep confirms no candidate. The size of the params and of the
+response stays sealed. And the format does not reach what holds the content itself: a bundle
+or a copy made before the erasure carries content and salt; and another action that is the
+same call, and is not erased, carries the same params. The action that opened an escalation,
+the calls that joined it and the call its approval let through are the same call, and
+`approved_escalation_id`, which an erasure keeps, ties the last of them to that escalation.
 
 **How an erased row reads (normative).** The columns §5.1 commits are kept by construction;
 every other column the row still carries is kept only because the redaction does not name
@@ -387,7 +475,9 @@ inputs and its trace — the columns listed above — and not the coarse grounds
 `decision_source` names which control decided (a policy, a contract, the cost ceiling, a cost
 that could not be resolved, the blast-radius scorer, the security posture), `policy_id` names
 the rule that matched when one did, and the bundle ships no rule catalogue, so that identifier
-names a rule without disclosing it. An erased action that carried a forensic snapshot still ships it in
+names a rule without disclosing it. In format 5 the row also keeps `approved_escalation_id`,
+which approval let the call through when one did, and the commitments to what was erased.
+An erased action that carried a forensic snapshot still ships it in
 `snapshots.jsonl` (§9), `damage_estimate` included. A verifier that renders an erased action
 MUST mark it as erased — the row carries `redacted_marker_hash` (§9) and its tombstone
 resolves under the rule below — and MUST NOT present what the row still carries as content
@@ -436,12 +526,13 @@ block_root := hex(H( 0x01 || u64le(actions_count) || merkle_root_bytes ))
 where `merkle_root_bytes` are the 32 raw bytes of `merkle_root(leaves)`. A block whose stored
 `actions_count` does not match its leaf set fails — this closes CVE-2012-2459-class odd-leaf
 duplication. Each block row also carries `prev_block_merkle`, `first_chain_version`,
-`last_chain_version` and `last_chain_hash`.
+`last_chain_version` and `last_chain_hash`, and in format 5 `signature` (below).
 
 **Last chain hash (normative).** When one leaf alone holds a block's `last_chain_version`,
 the block's `last_chain_hash` MUST equal the `chain_hash` that leaf stores, and a block where
 it does not is not intact. Neither the block root nor `prev_block_merkle` covers
-`last_chain_hash`, so this comparison is the only check of it. Where no leaf holds that slot,
+`last_chain_hash`, so without a key this comparison is the only check of it; the block
+signature of format 5 covers it. Where no leaf holds that slot,
 or more than one does, what the slot lacks or doubles is what is reported (§10).
 
 **Membership (normative).** A leaf belongs to a block **if and only if its own chain slot
@@ -453,6 +544,69 @@ block N+1 contributes its Action leaf to N and its Response leaf to N+1; a verif
 harvests the response off the rows it loaded by `chain_version` gets both blocks wrong, and
 its two failures look sound: a leaf too many in N (`actions_count` binds the root, so the
 root mismatches) and a slot with no leaf in N+1.
+
+### 7.1 Block signature (format 5)
+
+A deployment that holds a host secret signs each block it seals, from the moment its chain
+is under the identity of that secret, with its Ed25519 key (`k_sig`, §8), over:
+
+```
+"pylae:block_signature:v1"
+  || i64le(block_number) || i64le(first_chain_version) || i64le(last_chain_version)
+  || i64le(actions_count) || write_str(merkle_root)
+  || write_opt_str(prev_block_merkle) || write_str(last_chain_hash)
+```
+
+`signature` in `blocks.jsonl` is the 64 bytes of the signature in hex, or null. A deployment
+with no host secret signs no block, and the blocks a deployment sealed before it moved from
+Free to Pro (§4) carry none. A block row may also carry `first_action_id`, `last_action_id`
+and `created_at`: they are not signed, and no check reads them. The root does not cover the
+block's number, its range, its link or its last hash, and the signature covers all of them. A
+block that is renumbered no longer verifies; and a block taken from between two others leaves
+the next one linked to a root that is not there, a link that cannot be rewritten without
+breaking that block's signature. Block numbers need not be consecutive: a producer may skip
+one.
+
+**Checking a signature (normative).** A signature is checked with the public key of the
+deployment, 32 bytes, which a verifier is given. It MUST NOT take the key from the bundle:
+whoever writes a bundle again writes their own. Verification is strict: a key or a signature
+of small order, and a signature not in canonical form, do not verify. A verifier given no
+key judges no signature, and says that it checked none. Given one, on a bundle of format 5:
+
+- a signature that does not verify is a discrepancy, and its block is named: one made with
+  another key or over other values, and a `signature` that is not 64 bytes in hex. When no
+  signature of the bundle verifies, the key may be another deployment's, and a verifier says
+  that too;
+- a block with no signature after a block that carries one is a discrepancy, named;
+- the blocks with no signature before the first that carries one are named in a note, which
+  does not say why they carry none;
+- when no block carries a signature, or the bundle has no block, nothing was checked against
+  the key, and a verifier MUST NOT report the bundle as passed (§10, UNSIGNED). A bundle of
+  format 4 has no block signature, and gets that result.
+
+**What a signature covers (normative).** A leaf is **covered** when it recomputes (§10) and
+is reached, going back slot by slot through leaves that recompute, with no slot empty, from
+the last slot of a block whose signature verifies and whose `last_chain_hash` is the hash of
+the leaf in that slot. The signature fixes the hash of the block's last leaf, and a leaf
+that recomputes folds the hash of the leaf before it. So the leaves of the blocks before a
+signed one are covered too, those of blocks with no signature included, back to slot 1.
+Every other leaf is under no signature. A verifier that checks signatures MUST say which
+slots are covered and which are under none.
+
+- The leaves after the last block whose signature verifies are under none. Blocks taken
+  from the end of a bundle are not seen: the last covered slot is lower, and no more.
+- The leaf after a slot no leaf holds is not recomputed (§10). A signature does not reach
+  it, nor any leaf before it: those are covered only by a signed block that ends before the
+  empty slot. Whoever lacks the key can make such a slot by removing a row, and the leaves
+  that are then under no signature are no longer shown unchanged. The result is GAPS, never
+  PASSED, and it is not told apart from an honest loss.
+- A signature proves nothing against whoever holds the host secret, the operator included,
+  who can sign any chain. What a covered leaf shows is that it was not changed, since its
+  block was signed, by anyone who did not hold that secret.
+
+**External seal.** A later version of this document MAY give a block row an optional field
+for a seal made outside the deployment, by a timestamp authority or a transparency log. No
+producer writes one, and nothing in this version reads one.
 
 ---
 
@@ -621,8 +775,9 @@ completeness; it is **not** part of the keyless guarantee.
   when a removal fails, when a run ends before removing it, or when a process that has
   lost the chain writes its own again, and whoever writes the database can then name it in
   place of the current one.
-- **Insurability report (Ed25519).** The one artifact designed for asymmetric third-party
-  checking. It is **not part of the evidence bundle** — `pylae chain export` does not write
+- **Insurability report (Ed25519).** One of the two artifacts checked with the deployment's
+  public key; the other is the block signature of format 5 (§7.1), made with the same key. It
+  is **not part of the evidence bundle** — `pylae chain export` does not write
   it — and it is specified here because §8 is where every seed-keyed construction lives.
   Signed with `k_sig` used directly as the Ed25519 secret-scalar seed, so the keypair is
   deterministic per deployment and a broker re-fetching a report sees a stable key. The
@@ -649,10 +804,11 @@ completeness; it is **not** part of the keyless guarantee.
   signed under any key can carry the right one. This format does not anchor the public key
   to the chain, and a reader should not treat the report as self-authenticating.
 
-**Roadmap (out of scope for this version):** signing block roots with the Ed25519 deployment key
-and/or anchoring roots to an RFC 3161 timestamp or transparency log would extend
-independent verification to anti-operator tamper. Until then, do not claim a third party can
-prove the operator did not recompute their own chain.
+**Roadmap (out of scope for this version):** anchoring block roots to an RFC 3161 timestamp
+or a transparency log would extend independent verification to tampering by the operator. The
+block signature of format 5 (§7.1) does not: it is made with a key the operator holds, and
+shows only that whoever changed a covered leaf held it. Until then, do not claim a third
+party can prove the operator did not recompute their own chain.
 
 ---
 
@@ -668,15 +824,16 @@ prove the operator did not recompute their own chain.
 | `snapshots.jsonl` | the forensic snapshot behind every non-empty `snapshot_hash` |
 | `erasures.jsonl` | erasure leaves (an erased action's cleared content appears nowhere; the row itself still ships in `actions.jsonl`, emptied) |
 | `config_archive.jsonl` | content-addressed referents (see §9.2) |
-| `identity.json` | `{ stored_seed_fingerprint, instance_id, last_sealed_version, exported_at, tool_version }` |
+| `identity.json` | `{ stored_seed_fingerprint, instance_id, last_sealed_version, exported_at, tool_version }`, and from format 5 on `evidence_format` |
 | `REPORT.md` | human-readable summary + which verification level was achieved |
 | `MANIFEST.json` | written **last**; `{ created_at, tool_version, files: [{name, sha256, bytes}] }` covering every other file |
 
 Each `*.jsonl` line is one JSON object. A leaf's `prev_hash` and `prev_version` are **not**
 stored in the row — they are derived from the walk (the predecessor leaf's `chain_hash`, or
 the genesis hash for `chain_version == 1`). The following field mapping is **confirmed against
-real `pylae chain export` output**; the reference implementation is `pylae-verify`'s
-`bundle.rs`.
+real `pylae chain export` output** for format 4. What it says of format 5 is not: no producer
+has exported that format yet, and it is held to the vector of §11.2 and to bundles built from
+this text. The reference implementation is `pylae-verify`'s `bundle.rs`.
 
 **What a bullet lists.** Each bullet names every field a verifier **consumes** — nothing
 required to recompute or to report is omitted. A line MAY carry more than the bullet
@@ -706,7 +863,11 @@ the producer.
   `evaluation_trace`, `pii_detected`, `metadata`, `resource_uri`, `prompt_name`,
   `security_flags`, `response_hash`, each nullable), `chain_hash` (nullable, below), plus
   response-leaf fields `response_chain_version`, `response_raw_hash`, `response_truncated`,
-  `response_original_size`, `response_chain_timestamp`, `response_chain_hash`.
+  `response_original_size`, `response_chain_timestamp`, `response_chain_hash`. In format 5
+  also `session_id`, `internal_session_id`, `mcp_protocol_version`, `forwarded_params_hash`,
+  `approved_escalation_id` and `evaluation_trace_hash` (each nullable, §5.1), and
+  `commitment_salt`, 32 bytes in hex, null on an erased action: the tenth column an erasure
+  clears (§6).
   - **A response without its action leaf (normative for the producer).** The chain can
     stamp the response of an action it did not stamp. After the rows with an action leaf,
     the file carries every action row whose only leaf is its response leaf, an action with no
@@ -736,6 +897,30 @@ the producer.
     **This rule changes no preimage and no domain separator.** It states which stored value
     feeds an unchanged construction, so evidence produced before this clarification stays
     valid under it.
+
+    **In format 5** the three cases are the same, and the third is
+    `content_commitment(commitment_salt, request_params)` (§2.2), `""` when the row holds no
+    params. What feeds the other fields format 5 adds to the leaf (normative):
+    - `evaluation_trace_hash` is derived by the same rule without its first case, since a
+      trace is not truncated: on an erased action whose tombstone verifies (§6), the value
+      the row writes; on every other, `content_commitment(commitment_salt,
+      evaluation_trace)`, absent when the row holds no trace. A trace edited in a row that
+      was not erased is thus a leaf that does not recompute, with no check of its own. As
+      with the params, the `evaluation_trace_hash` and the `request_params_raw_hash` written
+      in a row that still holds its content are not what feeds the leaf.
+    - `id`, `internal_session_id`, `mcp_protocol_version`, `forwarded_params_hash` and
+      `approved_escalation_id` feed it as the row writes them. A reader who wants to know
+      whether the params left to send are the ones that arrived compares
+      `forwarded_params_hash` with the commitment to the params: they are equal if and only
+      if so.
+    - A row with an action leaf that is not erased MUST carry `commitment_salt`. One that
+      does not is a discrepancy, whatever content it holds, and whether or not its leaf can
+      be recomputed.
+    - `session_id`, when a row with an action leaf carries one, MUST name the session
+      `internal_session_id` names: the same text, or the same UUID written another way (§4
+      gives the forms). One that names another, or stands beside no `internal_session_id`,
+      is a discrepancy. A null `session_id` is held to nothing: emptying it is not seen, and the sealed session
+      is still there.
   - `snapshot_hash` (§5.1) is the empty string `""` when the action carried no forensic
     snapshot (the stamp-path sentinel). When it carried one, the value MUST be emitted here
     and the snapshot itself MUST appear in `snapshots.jsonl`; a bundle that omits the hash
@@ -781,7 +966,8 @@ the producer.
   block root of §7), `prev_block_merkle` (nullable), `actions_count`, `first_chain_version`,
   `last_chain_version`, `last_chain_hash`. `first_chain_version` and `last_chain_version` are
   **normative**: together they are the block's slot range, and §7 Membership decides from them
-  alone which leaves the verifier folds into the root. A producer writes each `block_number`
+  alone which leaves the verifier folds into the root. In format 5 also `signature`
+  (nullable, §7.1). A producer writes each `block_number`
   once, by `block_number` ascending (normative for the producer). A verifier MUST report a
   `block_number` two lines hold as a discrepancy; it MAY verify a file out of order by
   sorting it, and reports the order as a note.
@@ -791,6 +977,21 @@ highest `last_chain_version` of a block whose header is in the domain (§10), 0 
 its `tool_version` is the one `MANIFEST.json` carries. A verifier MUST report as a
 discrepancy a bundle where either differs, or whose `identity.json` lacks
 `last_sealed_version`.
+
+**The evidence format (normative).** `evidence_format` in `identity.json` is an integer token
+(§2.1) of 64 bits. A bundle without the member is of format 4; a producer of format 5 writes
+`5`. A verifier reads it before any row, builds every leaf by that format, and says which format it
+read. It MUST NOT try the construction of another format where one does not recompute. A
+bundle that declares a format the verifier does not read cannot be verified by it: the
+verifier MUST say so, MUST NOT report the bundle as altered, and judges nothing else of it.
+A member that holds anything but such a token leaves `identity.json` unreadable.
+
+Declaring another format than the one a bundle was made with never makes it pass when it
+holds an action leaf, a response leaf or an erasure leaf: the separator is inside each of
+those hashes. The two formats build an event leaf alike, so a bundle of events alone
+recomputes under either, and declared as format 4 it only loses the checks format 5 adds.
+Nothing seals `identity.json` (§9.1), and this is no protection against whoever rebuilds the
+chain whole.
 
 **Timestamp normalization.** The chain leaf commits the timestamp in the deployment's
 `to_rfc3339()` form (explicit `+00:00` offset); the JSON export serializes `DateTime<Utc>`
@@ -1097,7 +1298,8 @@ field of theirs is informational.
 An action leaf is stamped before its request is sent, so a `decision` of `allow` says that the
 producer decided to send it, and not that it did. Two records say more of one action, which
 each names in `action_chain_version`, the `chain_version` its leaf was stamped with, and in
-`action_id`, its row's `id`, which no action leaf commits to. If the action's row was never
+`action_id`, its row's `id`, which the action leaf commits to in format 5, and no leaf does
+in format 4. If the action's row was never
 written, that slot does not hold its leaf: it holds none, or the leaf of another row, which has
 another `id` and of which the record says nothing, and a `proxy.chain_gap` record is what
 accounts for the leaf that is missing. A producer writes at most one of the two for an action:
@@ -1216,6 +1418,7 @@ object, and no `pin.relabeled`.
   §4); recompute every block's Merkle and block root, and hold its `last_chain_hash` to its
   last leaf (§7); enforce the tombstone rule (§6) and config resolution (§9.2); verify
   `MANIFEST.json` (§9.1), and hold `identity.json` to the blocks and to the manifest (§9).
+  Every construction is the one of the evidence format the bundle declares (§9).
   Level 1 concludes one of three:
   - **PASSED** — every check holds, and every slot up to the highest a leaf holds holds one;
   - **GAPS** — no check fails, and slots no leaf holds remain. A gap is neither passed nor
@@ -1237,6 +1440,23 @@ object, and no `pin.relabeled`.
   both levels holds, and every slot holds a leaf or is threaded), **NOT INTACT** (nothing
   contradicts itself, and slots remain that records explain as dropped, that only an
   attestation accounts for, or that sit in a sealed block, below) or **FAILED**.
+
+**With the public key of the deployment (format 5).** The block signatures of §7.1 are
+checked with a public key the verifier is given. That check is neither level: Level 1 stays
+keyless, and Level 2 needs the seed. It adds one result, **UNSIGNED**: no check failed, and no
+block carries a signature, so nothing was checked against the key. The results go in this
+order: FAILED, UNSIGNED, GAPS.
+
+- A signature that does not verify, and a block with none after one that carries one, are
+  discrepancies like any other: FAILED.
+- UNSIGNED goes before GAPS, and names the gaps too. With a discrepancy the result is FAILED,
+  and the report still says that no block carries a signature.
+- With signatures that verify and gaps, the result is GAPS, and the report says which slots
+  the signatures cover and which are under none (§7.1).
+- A chain rebuilt whole by someone without the host secret does not pass with the key: the
+  signatures it had do not verify over the new blocks, signatures made with another key do
+  not verify, and with none the result is UNSIGNED. Without the key it passes, as every
+  keyless check does for whoever rewrites every row.
 
 **Gaps, and what explains them.** A `chain_version` that no leaf of any kind holds is a
 **gap**. Signed records explain gaps (§9.3): a slot is **threaded** when the record of a lost
@@ -1319,12 +1539,15 @@ gives it MUST count by these rules, so that two verifiers give the same counts.
   as its row states it. The note says this itself, by what Level 1 concluded: with PASSED, that
   Level 1 shows the bundle consistent and not who wrote it; with GAPS or FAILED, that it has not
   shown even that.
-- **What the join does not establish.** An action leaf does not commit to its row's `id` (§5.1), so
+- **What the join does not establish.** In format 4 an action leaf does not commit to its row's
+  `id` (§5.1), so
   no leaf seals which action a response belongs to, nor an indeterminate delivery joined by
   `action_id` alone: whoever can write the rows can exchange the `id` and the response of two
   actions, and every leaf still recomputes. Every leaf recomputes too when the `id` of one action is
   changed, in its row and in its snapshot: an event that names the action by slot and `id` then
-  accompanies none, and the action may be counted with none of these records. A
+  accompanies none, and the action may be counted with none of these records. In format 5 the
+  action leaf and the response leaf both commit to that `id` (§5.1, §5.4), and neither change
+  recomputes. In both formats a
   response-not-sealed event is joined by slot alone, and may speak of an action whose row was
   never written and whose slot another row holds (§9.3).
 - **What a record does not say.** A response leaf does not say who answered, the server or the
@@ -1342,10 +1565,25 @@ A conformant verifier states which level it achieved and never conflates the two
 
 ## 11. Versioning and conformance
 
-- Each domain separator carries an explicit version (`:v1`, `:v2`, `:v4`). A leaf stamped
-  under an older separator does not validate under a newer verifier even if the row survives
+- Each domain separator carries an explicit version (`:v1`, `:v2`, `:v4`, `:v5`). A leaf
+  stamped under one separator does not validate under another even if the row survives
   — this is deliberate anti-replay. A verifier MUST select the construction by the persisted
-  version/kind, never by guessing.
+  version/kind, never by guessing. For the constructions that differ between evidence formats
+  (§3), the persisted version is the format the bundle declares (§9).
+- **Adding a type of sealed record.** Every new type is an event leaf (§5.3) in a slot: this
+  format has no fifth kind of leaf, and adding a type changes the construction of no leaf
+  that exists. What its `details` carry is never erased, so they MUST NOT carry content of a
+  person, other than the identifiers of an operator that `actor` and `affected` already seal
+  (§9.3). When the record speaks of an action, it names it by `action_chain_version`, the
+  action's slot. A verifier that does not know the type hashes its leaf and does not
+  interpret it, and gives the bundle the result and the exit status it gives the same bundle
+  with a type it knows and does not interpret in that slot.
+- **Observations of an effect.** A sealed record written after an action MAY say what was
+  later observed of its effect, by the rule above and with no change of format. It is an
+  **observation**, never a verification: the producer's account of what it saw. Its `details`
+  carry neither the repository nor the number of what was observed. It is tied to a contract
+  only by an explicit rule, never because a name matches. No producer emits one in this
+  version.
 - A conformant verifier MUST read JSON with a parser that keeps **integer and float tokens
   apart** (§2.1), or recover the token from the raw text. This is not a preference about
   types: `1` and `1.0` are distinct inputs to both canonical encoders, so a reader that
@@ -1388,6 +1626,7 @@ details         {"reason":"insert_failed_non_buffered","slot":7}
 
 seed            3ae943125a572662cae5dce362ca6706d25d6e4e6869e8d57205b3dd8a9c59a9
 fingerprint     6521cb9a40bbeb79c04fabdf3af3d5719e5ef058c4356c4100ab1b0d9da8d138
+genesis_hash    e87b52457ad45d67f24247dc28b7c953b7248028e4667ceb117813071bdc3fc2
 k_evt           be1a64857c6838cfd945a74843e0345f0b68a2b4d5258aa2a0abc96851f9253a
 details_canonical_bytes
                 100200000006000000726561736f6e301a000000696e736572745f6661696c65645f6e6f6e5f627566666572656404000000736c6f74410700000000000000
@@ -1400,11 +1639,85 @@ k_sig pubkey    zjLdQmprTuSqbXdiF9t9eke9QcWOJNSUv/37ql59aeM=   (base64, Ed25519)
 Reading `details_canonical_bytes` against §2.1 is the fastest way to catch the two mistakes that
 produce a wrong preimage: `10` opens the object with `02000000` for its two members, whose
 keys appear **sorted** (`reason` before `slot`), and `41 0700000000000000` encodes `7` as a
-tagged `i64le` rather than as the text `7`.
+tagged `i64le` rather than as the text `7`. `genesis_hash` is the genesis of §4 for this
+fingerprint: where the chain of this deployment begins, whatever fingerprint it has later.
 
 **These values pin the construction, not just the output.** Any change to a separator, to
 either HKDF form, to the preimage layout or to `write_value` changes them. That is the
 intent: a producer that alters the construction must bump the affected separator in §3 and
 republish this vector, which is what keeps `:v1` meaning one thing.
+
+### 11.2 Conformance vector — evidence format 5
+
+One action of format 5 that an approved escalation let through, its response, its erasure,
+and the block that seals the three, signed. **These values are normative.** The fingerprint
+is 32 zero bytes, as in the fixtures of `pylae-verify`, and the salt, the ids and the signing
+key are made up for the vector: `signing_seed` is the 32 bytes Ed25519 derives the key pair
+from (RFC 8032), where a deployment uses `k_sig` (§8). Each line is `name value`, and a value
+that is absent from a preimage is written `(none)`.
+
+```
+fingerprint             0000000000000000000000000000000000000000000000000000000000000000
+genesis_hash            53419b0caaea9d0a7ad890d6dfe5cbad9127721d39f5d3690184c07c923d9447
+commitment_salt         d31303f104651b2c818f93b0b644acb2d9a05194bca2d67ae38ea92200290360
+
+request_params          {"n":1,"path":"/tmp/a"}
+params_commitment       86b0d8331e083ad62625d52d9fc35feb3c734e2c831e8d453902015613adef65
+evaluation_trace        {"final_decision":"allow","policy_name":"writes"}
+trace_commitment        6791c1aa36d727ad0bd20a613d2fd3d69d27500cc3ae7fa25fd3f75e95974b97
+response                {"data":"ok"}
+response_commitment     418cde6b041113f9a341f56fb2975a68d98b923e64e3b4453748093cf69ff622
+
+action.chain_version    1
+action.agent_id         agent
+action.method           tools/call
+action.tool_name        write_file
+action.decision         allow
+action.decision_source  escalation_approved
+action.policy_id        (none)
+action.server_id        server
+action.timestamp        2026-01-01T00:00:00+00:00
+action.snapshot_hash    ""
+action.request_params_truncated      false
+action.request_params_original_size  23
+action.id                            01a30000-0000-7000-8000-000000000001
+action.internal_session_id           01a30000-0000-7000-9000-0000000000aa
+action.mcp_protocol_version          2025-06-18
+action.approved_escalation_id        01a30000-0000-7000-a000-0000000000cc
+action_leaf             2da11db870e5c6fae765f014b987529b5160b2a1a19cfd71cf92ecc3b88ee088
+
+response.chain_version  2
+response.response_truncated          false
+response.response_original_size      13
+response.timestamp      2026-01-01T00:00:00+00:00
+response_leaf           a8601baa4d8b113323e6b9d93a60d24177341f97327838642cda62d41a834f71
+
+erasure.chain_version   3
+erasure.actor           system:retention
+erasure.reason          retention
+erasure.timestamp       2026-01-01T00:00:00+00:00
+tombstone_hash          d16e12bbc74c875d8752baed03c2452cbfda6cf0e771ec0b4dd8cd67addc1e94
+erasure_leaf            f4e3aac862a941a950b5b5194395346ef4ebe5fb98c12893c0a17aff192cfd63
+
+block.block_number      1
+block.first_chain_version            1
+block.last_chain_version             3
+block.actions_count     3
+block.prev_block_merkle (none)
+block.merkle_root       560c3760b088b2441c66d070988bf561ec84dc6b487e18597670252283b2bd68
+signed_bytes            70796c61653a626c6f636b5f7369676e61747572653a763101000000000000000100000000000000030000000000000003000000000000004000000035363063333736306230383862323434316336366430373039383862663536316563383464633662343837653138353937363730323532323833623262643638004000000066346533616163383632613934316139353062356235313934333935333436656634656265356662393863313238393363306131376166663139326366643633
+signing_seed            0707070707070707070707070707070707070707070707070707070707070707
+public_key              ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c
+signature               beca8c62d4c970c9240b5b42fed10775afc546d8ae47a727ecf785e362ef19778881a0de0cfac6bceca2498698b600c7e39193ccda24f31e992b4f9b0937360c
+```
+
+The action leaf folds `params_commitment` twice: as `params_hash`, and as
+`forwarded_params_hash`, because what was left to send is what arrived. Its
+`evaluation_trace_hash` is `trace_commitment`, the response leaf folds `response_commitment`
+and the action's `id`, and the tombstone folds that `id`, the erasure's timestamp, actor and
+reason, and `params_commitment` as `original_params_hash`. The three leaves link from
+`genesis_hash` in the order of their slots, and the block's `last_chain_hash` is
+`erasure_leaf`. Once erased, the row carries neither `request_params`, `evaluation_trace` nor
+`commitment_salt`, and its leaf recomputes from the commitments it kept (§9).
 
 *Report issues to security@pylae.net.*

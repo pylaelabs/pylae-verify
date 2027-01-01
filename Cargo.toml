@@ -16,6 +16,9 @@ serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a number token reads to the double it denotes (spec §2.1).
 serde_json = { version = "1", features = ["float_roundtrip"] }
 hex = "0.4"
+# The signature a deployment puts on a block, checked with `--key` (spec §7).
+# The tests sign the blocks of the bundles they build with it.
+ed25519-dalek = "2"
 
 [profile.release]
 lto = true
