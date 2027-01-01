@@ -4,11 +4,13 @@
 //! Evidence Format Specification and standard cryptography — no Pylae source,
 //! no private keys. Implements the STRUCTURAL (keyless) verification level;
 //! the ATTRIBUTION level is seed-keyed and out of scope by design (spec §8, §10).
+//! It reads evidence formats 4 and 5, and says which one it read.
 //!
 //! Exit codes:
 //! - 0: structural verification passed, or `--help` / `--version` asked for;
 //! - 1: a discrepancy was found;
-//! - 2: usage error, or the bundle could not be read;
+//! - 2: usage error, or the bundle could not be read, or it declares an
+//!   evidence format this version does not read;
 //! - 3: no discrepancy, and slots no leaf holds remain at Level 1: gaps
 //!   that leave linkage unproven, or a sealed block whose root is then not
 //!   judged (spec §10).
@@ -22,6 +24,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use pylae_verify::bundle::{Bundle, BundleWithText};
+use pylae_verify::chain::Format;
 use pylae_verify::compare::{compare, Comparison};
 use pylae_verify::records::{named_records, named_slots, Records};
 use pylae_verify::verify::{self, BeganOnFree, Outcome, Report};
@@ -238,6 +241,7 @@ fn print_report(b: &Bundle, r: &Report) {
     if !b.manifest.tool_version.is_empty() {
         println!("exported by Pylae {}", shown(&b.manifest.tool_version));
     }
+    println!("read as evidence format {}", r.format.number());
     let by_class = r.leaves_by_class;
     println!(
         "leaves: {} (actions {}, responses {}, erasures {}, events {}) · blocks: {} · \
@@ -381,9 +385,14 @@ fn note_allowed_actions(r: &Report) {
         ..none
     }) {
         // The only slots of counted actions not listed: those of every other one are.
+        let joined = match r.format {
+            Format::Four => "matched by row, which no leaf seals",
+            Format::Five => {
+                "matched by row: the action leaf and the response leaf both seal its id"
+            }
+        };
         line(format!(
-            "a response leaf, the server's or Pylae's, and nothing else (matched by row, which \
-             no leaf seals): {}",
+            "a response leaf, the server's or Pylae's, and nothing else ({joined}): {}",
             slots.len()
         ));
     }
@@ -476,6 +485,8 @@ fn print_comparison(earlier: &BundleWithText, r: &Report, c: &Comparison) {
     if !exported.is_empty() {
         println!("  exported{exported}");
     }
+    let format = earlier.bundle.format.number();
+    println!("  read as evidence format {format}");
     let sha256 = &earlier.manifest_sha256;
     println!("  SHA-256 of its MANIFEST.json: {sha256}");
     let classes: Vec<String> = c.rows.iter().map(|(of, n)| format!("{of} {n}")).collect();

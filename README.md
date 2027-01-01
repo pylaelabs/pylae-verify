@@ -20,6 +20,7 @@ cargo build --release
 pylae-verify 0.2.0 — structural verification (evidence format spec 0.3)
 bundle: tests/fixtures/demo-bundle
 exported by Pylae 0.2.1
+read as evidence format 4
 leaves: 65 (actions 50, responses 0, erasures 13, events 2) · blocks: 2 · snapshots: 0 · config artifacts: 4
 
 Level 1 — structural (keyless):

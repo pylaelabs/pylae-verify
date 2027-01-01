@@ -9,15 +9,16 @@
 #![allow(dead_code)]
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Number, Value};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use crate::canonical::sha256_hex;
+use crate::chain::Format;
 use crate::verify::jws_payload;
 
 /// A `T` written as a JSON object. The reader serde derives for a struct also
@@ -77,6 +78,61 @@ pub struct Identity {
     pub last_sealed_version: Option<i64>,
     #[serde(default)]
     pub tool_version: String,
+    /// The evidence format the bundle declares (spec §9): an integer token.
+    /// `None` when the member is absent, which is how a bundle of format 4
+    /// reads. Anything but an integer in its place, `null` included, leaves
+    /// `identity.json` unreadable.
+    #[serde(default, deserialize_with = "integer")]
+    pub evidence_format: Option<Number>,
+}
+
+/// A number written as an integer token (spec §2.1).
+fn integer<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Number>, D::Error> {
+    let number = Number::deserialize(value)?;
+    if number.is_f64() {
+        return Err(D::Error::custom(
+            "evidence_format is not an integer of 64 bits",
+        ));
+    }
+    Ok(Some(number))
+}
+
+/// The format a bundle is read as, by what its `identity.json` declares: 4
+/// with nothing declared. `Err` says that this version does not read the
+/// format declared, and so cannot verify the bundle. That is no finding
+/// about the bundle, and no verdict is given of it.
+fn format_declared(declared: Option<&Number>) -> Result<Format, String> {
+    match declared.map(|format| (format, format.as_u64())) {
+        None | Some((_, Some(4))) => Ok(Format::Four),
+        Some((_, Some(5))) => Ok(Format::Five),
+        Some((format, _)) => Err(format!(
+            "this bundle declares evidence format {format}, and this version of pylae-verify \
+             reads 4 and 5. It cannot be verified with this version; nothing here says it was \
+             altered."
+        )),
+    }
+}
+
+/// Refuses a bundle whose `identity.json` declares a format this version does
+/// not read, looking at that member alone: the rest of the document, like
+/// every other file, may then have a shape this version does not know, and
+/// is not judged. A document this cannot read, or that declares no such
+/// format, is left to the typed read.
+fn refuse_a_format_not_read(identity: Option<&[u8]>) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        evidence_format: Option<Number>,
+    }
+    let Some(identity) = identity.filter(|bytes| repeated_name(bytes).is_none()) else {
+        return Ok(());
+    };
+    match serde_json::from_slice::<Object<Declared>>(identity) {
+        Ok(Object(Declared {
+            evidence_format: Some(format),
+        })) if !format.is_f64() => format_declared(Some(&format)).map(|_| ()),
+        _ => Ok(()),
+    }
 }
 
 // ── Leaf rows ───────────────────────────────────────────────────────────────
@@ -105,6 +161,9 @@ pub struct ActionRow {
     pub policy_id: Option<String>,
     pub server_id: String,
     pub timestamp: String,
+    /// What only format 5 reads of the row ([`added_by_format_5`]).
+    #[serde(skip)]
+    pub format_5: ActionColumnsOfFormat5,
     /// Present once the exporter includes it (spec §9 / snapshot gap). Absent
     /// rows verify with the empty-sentinel snapshot the stamp path uses.
     #[serde(default)]
@@ -134,7 +193,8 @@ pub struct ActionRow {
     #[serde(default)]
     pub response_chain_hash: Option<String>,
     // The columns an erasure clears (spec §6). Read only to check that an
-    // erased row no longer carries them; no leaf commits any of them.
+    // erased row no longer carries them. No leaf commits any of them, except
+    // `evaluation_trace` in format 5 (spec §5.1).
     #[serde(default)]
     pub response_summary: Option<Value>,
     #[serde(default)]
@@ -151,6 +211,35 @@ pub struct ActionRow {
     pub security_flags: Option<Value>,
     #[serde(default)]
     pub response_hash: Option<Value>,
+}
+
+/// What evidence format 5 adds to the action leaf, or holds the row to (spec
+/// §5.1, §9), whatever the type of each value. All absent in format 4, where
+/// no check reads them: like any column a verifier does not consume, nothing
+/// written in one leaves a bundle of that format unreadable.
+#[derive(Debug, Default, Deserialize)]
+pub struct ActionColumnsOfFormat5 {
+    /// The session the client named. Null over stdio.
+    #[serde(default)]
+    pub session_id: Option<Value>,
+    /// The session the producer minted.
+    #[serde(default)]
+    pub internal_session_id: Option<Value>,
+    #[serde(default)]
+    pub mcp_protocol_version: Option<Value>,
+    /// The commitment to the parameters left to send, on an allowed action.
+    #[serde(default)]
+    pub forwarded_params_hash: Option<Value>,
+    /// The approved escalation that let the call through.
+    #[serde(default)]
+    pub approved_escalation_id: Option<Value>,
+    /// The commitment to `evaluation_trace`, which an erasure keeps.
+    #[serde(default)]
+    pub evaluation_trace_hash: Option<Value>,
+    /// The salt of the row's content commitments, 32 bytes in hex. An erasure
+    /// clears it with the content (spec §6).
+    #[serde(default)]
+    pub commitment_salt: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,6 +328,9 @@ pub struct ConfigRow {
 pub struct Bundle {
     /// The folder as it was given, which is what the report prints.
     pub dir: PathBuf,
+    /// The evidence format the bundle is read as: the one `identity.json`
+    /// declares, 4 when it declares none (spec §9).
+    pub format: Format,
     pub manifest: Manifest,
     pub identity: Identity,
     pub actions: Vec<ActionRow>,
@@ -434,15 +526,29 @@ fn parse_json<T: for<'de> Deserialize<'de>>(name: &str, bytes: Option<&[u8]>) ->
     Ok(document)
 }
 
+/// The columns `T` that format 5 adds to the row in `line`, and none in format
+/// 4. Read apart from the row, so that format 4 does not read them at all.
+fn added_by_format_5<T: Default + for<'de> Deserialize<'de>>(
+    format: Format,
+    line: &str,
+) -> serde_json::Result<T> {
+    match format {
+        Format::Four => Ok(T::default()),
+        Format::Five => serde_json::from_str(line),
+    }
+}
+
 /// Parse a JSONL file into typed rows. An absent file is treated as empty
 /// (the exporter always writes the file, possibly zero-length); the manifest
-/// check reports a required one that is missing. `embedded` finds a name
+/// check reports a required one that is missing. `complete` reads what the row
+/// takes from its line by the format of the bundle. `embedded` finds a name
 /// repeated in a document the row carries as a string. The text goes to
 /// `kept` when there is one.
 fn parse_jsonl<T: for<'de> Deserialize<'de>>(
     name: &'static str,
     bytes: Option<Vec<u8>>,
     kept: &mut Option<&mut Kept>,
+    complete: impl Fn(&mut T, &str) -> serde_json::Result<()>,
     embedded: impl Fn(&T) -> Option<Repeat>,
 ) -> Result<Vec<T>, String> {
     let Some(bytes) = bytes else {
@@ -454,8 +560,9 @@ fn parse_jsonl<T: for<'de> Deserialize<'de>>(
         if let Some(repeat) = repeated_name(line.as_bytes()) {
             return Err(malformed(name, number, "an object", &repeat));
         }
-        let Object(row) =
-            serde_json::from_str(line).map_err(|e| format!("{name} line {number}: {e}"))?;
+        let Object(row) = serde_json::from_str(line)
+            .and_then(|Object(mut row)| complete(&mut row, line).map(|()| Object(row)))
+            .map_err(|e| format!("{name} line {number}: {e}"))?;
         if let Some(repeat) = embedded(&row) {
             let object = "an object of the document in its content";
             return Err(malformed(name, number, object, &repeat));
@@ -546,24 +653,44 @@ impl Bundle {
             Ok(bytes)
         };
         let manifest_bytes = read_bundle_file(dir, "MANIFEST.json")?;
-        let manifest = parse_json("MANIFEST.json", manifest_bytes.as_deref())?;
+        let manifest = parse_json("MANIFEST.json", manifest_bytes.as_deref());
+        // The format declared goes before everything else, the manifest
+        // included: of a format this version does not read, nothing is judged.
+        let identity_bytes = match (read("identity.json"), &manifest) {
+            (Ok(bytes), _) => bytes,
+            (Err(_), Err(manifest)) => return Err(manifest.clone()),
+            (Err(identity), Ok(_)) => return Err(identity),
+        };
+        refuse_a_format_not_read(identity_bytes.as_deref())?;
+        let manifest = manifest?;
         if let Some(kept) = &mut kept {
             kept.manifest = manifest_bytes.unwrap_or_default();
         }
-        let identity = parse_json("identity.json", read("identity.json")?.as_deref())?;
+        let identity: Identity = parse_json("identity.json", identity_bytes.as_deref())?;
+        let format = format_declared(identity.evidence_format.as_ref())?;
         let bytes = read("actions.jsonl")?;
-        let actions = parse_jsonl("actions.jsonl", bytes, &mut kept, |_| None)?;
+        let actions = parse_jsonl(
+            "actions.jsonl",
+            bytes,
+            &mut kept,
+            |row: &mut ActionRow, line| {
+                row.format_5 = added_by_format_5(format, line)?;
+                Ok(())
+            },
+            |_| None,
+        )?;
         let bytes = read("erasures.jsonl")?;
-        let erasures = parse_jsonl("erasures.jsonl", bytes, &mut kept, |_| None)?;
+        let erasures = parse_jsonl("erasures.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
         let bytes = read("events.jsonl")?;
-        let events = parse_jsonl("events.jsonl", bytes, &mut kept, |_| None)?;
+        let events = parse_jsonl("events.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
         let bytes = read("blocks.jsonl")?;
-        let blocks = parse_jsonl("blocks.jsonl", bytes, &mut kept, |_| None)?;
+        let blocks = parse_jsonl("blocks.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
         let bytes = read("config_archive.jsonl")?;
         let configs = parse_jsonl(
             "config_archive.jsonl",
             bytes,
             &mut kept,
+            |_, _| Ok(()),
             repeated_name_in_content,
         )?;
         // Absent on bundles exported before the file existed. Those carry no
@@ -571,11 +698,12 @@ impl Bundle {
         // bundle that DOES commit to a snapshot and ships no row is caught by
         // the verifier, not here.
         let bytes = read("snapshots.jsonl")?;
-        let snapshots = parse_jsonl("snapshots.jsonl", bytes, &mut kept, |_| None)?;
+        let snapshots = parse_jsonl("snapshots.jsonl", bytes, &mut kept, |_, _| Ok(()), |_| None)?;
         // Not parsed: only its bytes are held to the manifest.
         read("REPORT.md")?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            format,
             manifest,
             identity,
             actions,

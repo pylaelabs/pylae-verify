@@ -16,8 +16,8 @@ use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 
 use crate::bundle::{Bundle, BundleWithText, ErasureRow};
-use crate::chain::normalize_timestamp;
-use crate::verify::{format_runs, recomputed_tombstone, CLEARED_BY_ERASURE, DOMAIN_MAX};
+use crate::chain::{normalize_timestamp, Format};
+use crate::verify::{format_runs, recomputed_tombstone, CLEARED_BY_ERASURE, DOMAIN_MAX, SALT};
 
 // ── What is compared ────────────────────────────────────────────────────────
 
@@ -32,6 +32,20 @@ struct RowFile {
     /// The columns this version knows, which are the ones the export writes.
     /// Any other is not judged (spec §9), and named when its row differs.
     columns: &'static [&'static str],
+    /// Those evidence format 5 adds to them (spec §9). In format 4 they are
+    /// columns this version does not know, as they always were.
+    added_by_format_5: &'static [&'static str],
+}
+
+impl RowFile {
+    /// The columns known in a comparison of bundles of `format`.
+    fn known(&self, format: Format) -> impl Iterator<Item = &'static str> {
+        let added: &'static [&'static str] = match format {
+            Format::Four => &[],
+            Format::Five => self.added_by_format_5,
+        };
+        self.columns.iter().chain(added).copied()
+    }
 }
 
 #[rustfmt::skip]
@@ -53,38 +67,47 @@ const FILES: [RowFile; 6] = [
             "request_params_original_size", "request_params_raw_hash", "response_chain_hash",
             "response_chain_version", "response_raw_hash", "response_truncated",
             "response_original_size", "response_chain_timestamp", "snapshot_hash",
+        ],
+        added_by_format_5: &[
+            "mcp_protocol_version", "forwarded_params_hash", "approved_escalation_id",
+            "evaluation_trace_hash", SALT,
         ] },
     RowFile { name: "events.jsonl", rows: "events", by: "slot(s)",
         keys: |b| b.events.iter().map(|e| (e.id.as_str().into(), Place::Number(e.chain_version))).collect(),
         columns: &[
             "id", "event_type", "timestamp", "details", "signature", "event_uid", "chain_hash",
             "chain_version",
-        ] },
+        ],
+        added_by_format_5: &[] },
     RowFile { name: "erasures.jsonl", rows: "erasures", by: "slot(s)",
         keys: |b| b.erasures.iter().map(|e| (e.id.as_str().into(), Place::Number(e.chain_version))).collect(),
         columns: &[
             "id", "target_action_id", "actor", "reason", "timestamp", "chain_hash",
             "chain_version", "tombstone_hash", "original_params_hash",
-        ] },
+        ],
+        added_by_format_5: &[] },
     RowFile { name: "snapshots.jsonl", rows: "snapshots", by: "slot(s)",
         keys: |b| b.snapshots.iter().map(|s| (s.action_id.as_str().into(), Place::Number(s.chain_version))).collect(),
         columns: &[
             "action_id", "chain_version", "security_posture", "cost_ceiling", "agent_profile_id",
             "active_policy_ids", "active_contract_id", "damage_estimate", "snapshot_hash",
             "created_at",
-        ] },
+        ],
+        added_by_format_5: &[] },
     RowFile { name: "blocks.jsonl", rows: "blocks", by: "block(s)",
         keys: |b| b.blocks.iter().map(|b| (b.block_number.to_string().into(), Place::Number(b.block_number))).collect(),
         columns: &[
             "block_number", "merkle_root", "prev_block_merkle", "actions_count",
             "first_action_id", "last_action_id", "first_chain_version", "last_chain_version",
             "last_chain_hash", "created_at",
-        ] },
+        ],
+        added_by_format_5: &[] },
     RowFile { name: "config_archive.jsonl", rows: "config artifacts", by: "hash(es)",
         // Cut at a character: the hash is the bundle's word, and need not be ASCII.
         keys: |b| b.configs.iter().map(|c| (c.content_hash.as_str().into(),
             Place::Name(c.content_hash.chars().take(12).collect()))).collect(),
-        columns: &["content_hash", "kind", "content", "metadata", "archived_at_utc"] },
+        columns: &["content_hash", "kind", "content", "metadata", "archived_at_utc"],
+        added_by_format_5: &[] },
 ];
 
 /// The columns that hold an instant. A bundle may write one in either of two
@@ -99,8 +122,8 @@ const INSTANTS: [&str; 6] = [
 //
 // Each write in the words of the report, with the columns it touches.
 
-/// An erasure, made once: it clears the columns of [`CLEARED_BY_ERASURE`] and
-/// sets four markers (spec §6).
+/// An erasure, made once: it clears the columns of [`CLEARED_BY_ERASURE`] and,
+/// in format 5, the [`SALT`], and sets four markers (spec §6).
 const ERASED: &str = "erased since";
 #[rustfmt::skip]
 const MARKERS: [&str; 4] = ["redacted_marker_hash", "redacted_at", "redacted_actor", "redacted_reason"];
@@ -129,7 +152,8 @@ const FLAGS: [&str; 2] = ["pii_detected", "security_flags"];
 /// depends on columns no row of another file has, so none is found in those.
 fn later_write(column: &str, a: &Columns, b: &Columns, erased: bool) -> Option<&'static str> {
     let unset = |columns: &[&str]| columns.iter().all(|c| !a.contains_key(*c));
-    let clearable = CLEARED_BY_ERASURE.iter().any(|(name, _)| *name == column);
+    // The salt is a column only in format 5: in format 4 none is compared.
+    let clearable = column == SALT || CLEARED_BY_ERASURE.iter().any(|(name, _)| *name == column);
     let marker = MARKERS.contains(&column);
     let reserved =
         a.get("cost_estimated") == Some(&Value::Bool(true)) && unset(&["cost_settled_at"]);
@@ -238,6 +262,8 @@ type Findings = BTreeMap<Finding, BTreeSet<usize>>;
 /// The rows of one file, held to the later bundle's.
 struct Held<'a> {
     file: &'a RowFile,
+    /// The format the two bundles are compared as.
+    format: Format,
     /// The later bundle's whose tombstone recomputes, by tombstone.
     erasures: &'a HashMap<&'a str, &'a ErasureRow>,
     found: Findings,
@@ -296,8 +322,8 @@ impl Held<'_> {
             return;
         };
         let erased = erased_since(a, b, self.erasures);
-        for column in self.file.columns {
-            if a.get(*column) != b.get(*column) {
+        for column in self.file.known(self.format) {
+            if a.get(column) != b.get(column) {
                 let write = later_write(column, a, b, erased);
                 find(write.map_or(Finding::Changed(column), Finding::Written));
             }
@@ -317,7 +343,7 @@ impl<'de> Visitor<'de> for &mut Held<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut row: A) -> Result<Columns, A::Error> {
         let mut columns = Columns::new();
         while let Some(name) = row.next_key::<String>()? {
-            if !self.file.columns.contains(&name.as_str()) {
+            if !self.file.known(self.format).any(|known| known == name) {
                 row.next_value::<IgnoredAny>()?;
                 let unknown = format!("{name} ({})", self.file.name);
                 self.unknown.insert(unknown);
@@ -421,10 +447,20 @@ impl Comparison {
 }
 
 /// Holds every row of `earlier` to `later`.
+///
+/// The two are bundles of one deployment, and so of one evidence format: a
+/// database holds one. The columns format 5 adds are compared when either
+/// declares it, so that one of format 5 held to one that declares another
+/// shows what differs.
 pub fn compare(earlier: &BundleWithText, later: &BundleWithText) -> Comparison {
+    let format = if earlier.bundle.format == Format::Five {
+        Format::Five
+    } else {
+        later.bundle.format
+    };
     let erasures = later.bundle.erasures.iter();
     let erasures = erasures
-        .filter(|e| recomputed_tombstone(e) == e.tombstone_hash)
+        .filter(|e| recomputed_tombstone(later.bundle.format, e) == e.tombstone_hash)
         .map(|e| (e.tombstone_hash.as_str(), e))
         .collect();
     let mut comparison = Comparison::default();
@@ -434,6 +470,7 @@ pub fn compare(earlier: &BundleWithText, later: &BundleWithText) -> Comparison {
         let (twins, _) = rows_of(file, later);
         let mut held = Held {
             file,
+            format,
             erasures: &erasures,
             found: Findings::new(),
             unknown: &mut unknown,

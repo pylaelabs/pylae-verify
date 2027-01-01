@@ -6,6 +6,10 @@
 //! bundle manifest. Level 2 (ATTRIBUTION) is seed-keyed and out of scope — it
 //! is always reported as skipped.
 //!
+//! Which construction builds a leaf is the bundle's evidence format, the one
+//! `identity.json` declares (spec §3, §9): format 4 is read as it always was,
+//! and format 5 by its own constructions, with the checks it adds.
+//!
 //! Three outcomes ([`Outcome`]). Any leaf/Merkle/tombstone/manifest mismatch or
 //! config resolution failure is a discrepancy, and structural verification
 //! fails. A slot no leaf holds is not one: at Level 1 it is a **gap** (spec
@@ -23,8 +27,9 @@ use serde_json::Value;
 use crate::bundle::{ActionRow, BlockRow, Bundle, ErasureRow, EventRow, SnapshotRow};
 use crate::canonical::{canonical_json, canonical_params_hash, canonical_value_hash, sha256_hex};
 use crate::chain::{
-    block_root, free_fingerprint, genesis_hash, normalize_timestamp, tombstone_hash, ActionLeaf,
-    ErasureLeaf, EventLeaf, ResponseLeaf, SnapshotInputs,
+    block_root, content_commitment, free_fingerprint, genesis_hash, normalize_timestamp,
+    tombstone_hash_of, ActionLeaf, ActionLeafV5, ErasureLeaf, EventLeaf, Format, ResponseLeaf,
+    SnapshotInputs,
 };
 use crate::records::{beside_allowed_actions, AllowedActions};
 
@@ -37,6 +42,8 @@ pub const DOMAIN_MAX: i64 = (1 << 53) - 1;
 
 #[derive(Default)]
 pub struct Report {
+    /// The evidence format the bundle was read as (spec §9).
+    pub format: Format,
     pub genesis_error: Option<String>,
     /// The chain is read from the Free fingerprint of the bundle's own
     /// `instance_id`, and not from the declared one (spec §4).
@@ -277,8 +284,10 @@ fn beginning(b: &Bundle, declared: &str) -> (String, Option<i64>) {
 }
 
 pub fn verify(b: &Bundle) -> Report {
+    let format = b.format;
     // ── MANIFEST integrity (spec §9.1) ─────────────────────────────────────
     let mut r = Report {
+        format,
         manifest_problems: b.verify_manifest(),
         allowed_actions: beside_allowed_actions(b),
         ..Default::default()
@@ -468,14 +477,20 @@ pub fn verify(b: &Bundle) -> Report {
             }
         };
 
-        let recomputed = recompute_leaf(leaf, prev, &era_by_target, &mut r);
-        if recomputed == stored {
-            recomputed_clean.insert(cv);
-        } else {
-            r.leaf_mismatches.push(format!(
+        match recompute_leaf(format, leaf, prev, &era_by_target, &mut r) {
+            Ok(recomputed) if recomputed == stored => {
+                recomputed_clean.insert(cv);
+            }
+            Ok(_) => r.leaf_mismatches.push(format!(
                 "chain_version {cv} ({}): recomputed hash != stored",
                 leaf.kind()
-            ));
+            )),
+            // The row cannot feed the leaf's preimage: no hash of it is the
+            // stored one.
+            Err(why) => r.leaf_mismatches.push(format!(
+                "chain_version {cv} ({}): recomputed hash != stored ({why})",
+                leaf.kind()
+            )),
         }
     }
 
@@ -501,9 +516,10 @@ pub fn verify(b: &Bundle) -> Report {
         }
         if let Some(next) = slot.checked_add(1) {
             if let (Some(after), Some(stored)) = (index.get(&next), stored_by_cv.get(&next)) {
-                if after.recomputable()
-                    && recompute_leaf(after, &witness.stamp, &era_by_target, &mut r) != *stored
-                {
+                let recomputed = |r: &mut Report| {
+                    recompute_leaf(format, after, &witness.stamp, &era_by_target, r)
+                };
+                if after.recomputable() && recomputed(&mut r).ok().as_deref() != Some(*stored) {
                     located.insert(next);
                 }
             }
@@ -528,7 +544,7 @@ pub fn verify(b: &Bundle) -> Report {
     let action_by_id: HashMap<&str, &ActionRow> =
         b.actions.iter().map(|a| (a.id.as_str(), a)).collect();
     for e in &b.erasures {
-        let recomputed = recomputed_tombstone(e);
+        let recomputed = recomputed_tombstone(format, e);
         if recomputed != e.tombstone_hash {
             r.tombstone_problems.push(format!(
                 "erasure of {}: tombstone_hash does not recompute",
@@ -883,10 +899,11 @@ pub fn verify(b: &Bundle) -> Report {
     r
 }
 
-/// The tombstone an erasure row's own fields recompute to (spec §6), which is
-/// the one it stores when the row was not altered.
-pub(crate) fn recomputed_tombstone(e: &ErasureRow) -> String {
-    tombstone_hash(
+/// The tombstone an erasure row's own fields recompute to (spec §6) in a
+/// bundle of `format`, which is the one it stores when the row was not altered.
+pub(crate) fn recomputed_tombstone(format: Format, e: &ErasureRow) -> String {
+    tombstone_hash_of(
+        format,
         &e.target_action_id,
         &normalize_timestamp(&e.timestamp),
         &e.actor,
@@ -910,6 +927,11 @@ pub(crate) const CLEARED_BY_ERASURE: [(&str, [u64; 3]); 9] = [
     ("security_flags", [0, 2, 1]),
     ("response_hash", [0, 2, 5]),
 ];
+
+/// The column evidence format 5 adds to those an erasure clears: the salt of
+/// the row's content commitments (spec §6). While it is there, whoever holds a
+/// candidate for an erased content can still confirm it.
+pub(crate) const SALT: &str = "commitment_salt";
 
 /// The value an erased row still carries in `column`, if any.
 fn cleared_column<'a>(a: &'a ActionRow, column: &str) -> Option<&'a Value> {
@@ -1229,15 +1251,21 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Recompute a leaf's chain_hash from the bundle row. `prev` is the
-/// predecessor leaf's stored hash (or genesis for chain_version 1).
+/// Recompute a leaf's chain_hash from the bundle row, by the constructions of
+/// `format`. `prev` is the predecessor leaf's stored hash (or genesis for
+/// chain_version 1). `Err` says why the row cannot feed its leaf's preimage,
+/// which only an action leaf of format 5 can say.
 fn recompute_leaf(
+    format: Format,
     leaf: &Leaf<'_>,
     prev: &str,
     era_by_target: &HashMap<&str, &ErasureRow>,
     r: &mut Report,
-) -> String {
-    match leaf {
+) -> Result<String, &'static str> {
+    Ok(match leaf {
+        Leaf::Action(a) if format == Format::Five => {
+            return recompute_action_v5(a, prev, era_by_target)
+        }
         Leaf::Action(a) => {
             let ts = normalize_timestamp(&a.timestamp);
             let snapshot_hash = a.snapshot_hash.as_deref().unwrap_or("");
@@ -1273,7 +1301,7 @@ fn recompute_leaf(
                 timestamp: &ts,
                 tombstone_hash: &e.tombstone_hash,
             }
-            .hash()
+            .hash_of(format)
         }
         Leaf::Event(e) => {
             let ts = normalize_timestamp(&e.timestamp);
@@ -1303,12 +1331,96 @@ fn recompute_leaf(
                 response_original_size: a.response_original_size.unwrap_or(0),
                 timestamp: &ts,
             }
-            .hash()
+            .hash_of(format)
         }
-    }
+    })
 }
 
-/// Resolve an action's params_hash, by the normative rule of spec §9:
+/// The hash of an action leaf of format 5 (spec §5.1), fed by the rule of spec
+/// §9. Its `params_hash` and the commitment to the trace of the decision are
+/// taken as the row writes them only where the content cannot serve: truncated
+/// away, or erased under a tombstone that verifies. Everywhere else they are
+/// recomputed from the content the row holds, under the salt of the row, which
+/// is what sees a content or a trace that was edited. The other fields format 5
+/// adds are folded as the row writes them.
+fn recompute_action_v5(
+    a: &ActionRow,
+    prev: &str,
+    era_by_target: &HashMap<&str, &ErasureRow>,
+) -> Result<String, &'static str> {
+    fn text(value: &Option<Value>) -> Result<Option<&str>, &'static str> {
+        match value {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err("a field its leaf seals holds what is not text"),
+        }
+    }
+    let salt = salt_of(a);
+    let commitment = |content: &Value| {
+        let salt = salt.ok_or("its row holds a content, and no salt to commit it under")?;
+        Ok::<_, &'static str>(content_commitment(&salt, content))
+    };
+    let erasure = a
+        .redacted_marker_hash
+        .as_deref()
+        .zip(era_by_target.get(a.id.as_str()))
+        .filter(|(marker, e)| {
+            let tombstone = recomputed_tombstone(Format::Five, e);
+            tombstone == e.tombstone_hash && tombstone == *marker
+        })
+        .map(|(_, e)| *e);
+    let truncated = a.request_params_truncated.unwrap_or(false);
+    let params_hash = match (&a.request_params_raw_hash, erasure, &a.request_params) {
+        (Some(raw), _, _) if truncated => raw.clone(),
+        (Some(raw), Some(_), _) => raw.clone(),
+        (None, Some(e), _) => e.original_params_hash.clone(),
+        (_, None, None) => String::new(),
+        (_, None, Some(params)) => commitment(params)?,
+    };
+    let trace_hash = match (erasure, &a.evaluation_trace) {
+        (Some(_), _) => text(&a.format_5.evaluation_trace_hash)?.map(str::to_string),
+        (None, None) => None,
+        (None, Some(trace)) => Some(commitment(trace)?),
+    };
+    let ts = normalize_timestamp(&a.timestamp);
+    Ok(ActionLeafV5 {
+        shared: ActionLeaf {
+            prev_hash: prev,
+            // An action leaf is placed only at its own slot, so the row has
+            // one.
+            chain_version: a.chain_version.unwrap_or_default(),
+            agent_id: &a.agent_id,
+            method: &a.method,
+            tool_name: a.tool_name.as_deref(),
+            params_hash: &params_hash,
+            decision: &a.decision,
+            decision_source: a.decision_source.as_deref(),
+            policy_id: a.policy_id.as_deref(),
+            server_id: &a.server_id,
+            timestamp: &ts,
+            snapshot_hash: a.snapshot_hash.as_deref().unwrap_or(""),
+            request_params_truncated: truncated,
+            request_params_original_size: a.request_params_original_size.unwrap_or(0),
+        },
+        id: &a.id,
+        internal_session_id: text(&a.format_5.internal_session_id)?,
+        mcp_protocol_version: text(&a.format_5.mcp_protocol_version)?,
+        forwarded_params_hash: text(&a.format_5.forwarded_params_hash)?,
+        approved_escalation_id: text(&a.format_5.approved_escalation_id)?,
+        evaluation_trace_hash: trace_hash.as_deref(),
+    }
+    .hash())
+}
+
+/// The salt of a row's content commitments: 32 bytes, which the row writes in
+/// hex. `None` when the row carries none, or what it carries is not one.
+fn salt_of(a: &ActionRow) -> Option<[u8; 32]> {
+    let mut salt = [0u8; 32];
+    hex::decode_to_slice(a.format_5.commitment_salt.as_ref()?.as_str()?, &mut salt).ok()?;
+    Some(salt)
+}
+
+/// Resolve an action's params_hash in format 4, by the normative rule of spec §9:
 ///
 ///  1. `request_params_truncated` → `request_params_raw_hash`, the pre-truncation
 ///     commitment the leaf carries. Past the producer's threshold `request_params`
@@ -1341,7 +1453,7 @@ fn resolve_params_hash(
         a.redacted_marker_hash.as_deref(),
         era_by_target.get(a.id.as_str()),
     ) {
-        let th = recomputed_tombstone(e);
+        let th = recomputed_tombstone(Format::Four, e);
         if th == e.tombstone_hash && th == marker {
             return a
                 .request_params_raw_hash

@@ -14,6 +14,8 @@ repository = "https://github.com/pylaelabs/pylae-verify"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a number token reads to the double it denotes (spec §2.1).
+# Not raw_value: with it, a member name of its own inside a sealed value makes
+# the library read that value as another one.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 hex = "0.4"
 # The signature a deployment puts on a block, checked with `--key` (spec §7).
